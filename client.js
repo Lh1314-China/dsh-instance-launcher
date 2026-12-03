@@ -39,11 +39,44 @@ window.__ModuleLoader__.load({
     const clientToken = String(globalThis.__INSTANCE_LAUNCHER_TOKEN__ ?? '')
     const HEADERS = clientToken ? { 'x-instance-token': clientToken } : {}
 
+    // host 重启后 token 会换一把，旧页面带着旧 token 请求必然 401。
+    // 这时自动刷新一次，让页面重新从 index.html 拿当前 token（用户就不用记着按 F5）。
+    // 防循环：60 秒内只自动刷一次；sessionStorage 不可用就不刷，保留原来的显式提示。
+    // 弱耦合（砚 2026-12-03 提醒）：触发条件是「错误文本里含 client token」——
+    // 依赖 host 侧的错误文案；哪天文案改了，自动刷新会静默失效、退回显式提示，不会炸。
+    const STALE_TOKEN_KEY = 'dsh-instance-launcher:token-reload-at'
+    const reloadOnceForStaleToken = (status, data) => {
+      if (status !== 401) return false
+      if (!String(data?.error ?? '').includes('client token')) return false
+      // catch 只包 sessionStorage 本身：逻辑出错要抛出来，不能和「storage 不可用」混为一谈。
+      let last = 0
+      try {
+        last = Number(sessionStorage.getItem(STALE_TOKEN_KEY) ?? 0)
+      } catch {
+        return false
+      }
+      if (last > 0 && Date.now() - last < 60000) return false
+      try {
+        sessionStorage.setItem(STALE_TOKEN_KEY, String(Date.now()))
+      } catch {
+        return false
+      }
+      setTimeout(() => {
+        try {
+          location.reload()
+        } catch {
+          /* 刷新失败就算了，下一次点击还会给出显式提示 */
+        }
+      }, 250)
+      return true
+    }
+
     const jget = async (url) => {
       try {
         const res = await fetch(url, { cache: 'no-store', headers: HEADERS })
         const data = await res.json().catch(() => ({ ok: false, error: 'HTTP ' + res.status }))
         if (!res.ok && !data.error) data.error = 'HTTP ' + res.status
+        if (reloadOnceForStaleToken(res.status, data)) return { ok: false, error: '凭据已更新，正在刷新页面…' }
         return data
       } catch (e) {
         return { ok: false, error: String(e?.message ?? e) }
@@ -55,6 +88,7 @@ window.__ModuleLoader__.load({
         const res = await fetch(url, { method: 'POST', cache: 'no-store', headers: HEADERS })
         const data = await res.json().catch(() => ({ ok: false, error: 'HTTP ' + res.status }))
         if (!res.ok && !data.error) data.error = 'HTTP ' + res.status
+        if (reloadOnceForStaleToken(res.status, data)) return { ok: false, error: '凭据已更新，正在刷新页面…' }
         return data
       } catch (e) {
         return { ok: false, error: String(e?.message ?? e) }
