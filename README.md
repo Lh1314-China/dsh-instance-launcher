@@ -63,13 +63,14 @@ npx dsh-instance-launcher install --profile web
 | 端口 | 19000-19999 自动找空闲 |
 | 进程 | detached + unref；宿主重启/退出不影响已拉起的实例 |
 
-实例根默认 `%USERPROFILE%\dsh-instances`，可用环境变量 `DSH_INSTANCE_ROOT` 覆盖。
+实例根默认 `<DSH_HOME>/dsh-instances`——**每个 DSH 各自一份**，两个 DSH 不会共用实例表。
+可用环境变量 `DSH_INSTANCE_ROOT` 覆盖。
 
 ## 配置（环境变量）
 
 | 变量 | 作用 |
 |---|---|
-| `DSH_INSTANCE_ROOT` | 实例根目录（默认 `~/dsh-instances`） |
+| `DSH_INSTANCE_ROOT` | 实例根目录（默认 `<DSH_HOME>/dsh-instances`） |
 | `DSH_INSTANCE_IDLE_MIN` | 空闲自动关的分钟数（默认 30；设 `0` 关闭这个行为） |
 
 ## 安全

@@ -163,8 +163,18 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms))
 }
 
-function instancesRoot(config = {}) {
-  return process.env.DSH_INSTANCE_ROOT || config.instancesRoot || join(homedir(), 'dsh-instances')
+export function instancesRoot(config = {}) {
+  return process.env.DSH_INSTANCE_ROOT || config.instancesRoot || join(dshHome(), 'dsh-instances')
+}
+
+/**
+ * 当前这个 DSH 的家目录。
+ * 实例根挂在它下面，而不是写死 ~/dsh-instances —— 否则两个 DSH（不同 DSH_HOME）
+ * 会共用同一个 instances.json，互相看见、甚至互相停掉对方的实例。
+ * 显式设 DSH_INSTANCE_ROOT 仍可覆盖（测试/特殊布置用）。
+ */
+function dshHome() {
+  return process.env.DSH_HOME || join(homedir(), '.dsh')
 }
 
 function registryPath(config = {}) {
