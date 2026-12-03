@@ -114,11 +114,12 @@ window.__ModuleLoader__.load({
       const launch = async () => {
         setBusy(true)
         setMsg('')
-        const nm = 'inst-' + Date.now().toString(36)
-        const d = await jpost(API_LAUNCH + '?name=' + encodeURIComponent(nm))
+        const d = await jpost(API_LAUNCH)
         if (!d.ok) setMsg('启动失败：' + (d.error || '未知错误'))
-        else setMsg('正在启动 ' + d.name + '……拿到 token 后会自动出现在列表里（最长约 2 分钟）')
+        else if (d.reused) setMsg('已经有一个在跑，直接打开它——没有新建，不会多占内存。')
+        else setMsg('正在启动……拿到 token 后会自动出现在列表里（最长约 2 分钟）')
         setBusy(false)
+        refresh()
       }
 
       const stop = async (nm) => {
@@ -131,6 +132,8 @@ window.__ModuleLoader__.load({
         if (url) window.open(url, '_blank', 'noopener')
       }
 
+      const running = rows.find((r) => r.alive && r.status === 'running')
+
       return h(
         'div',
         { style: S.wrap },
@@ -138,9 +141,13 @@ window.__ModuleLoader__.load({
           'div',
           { style: S.head },
           h('div', { style: S.title }, 'DSH 实例启动器'),
-          h('button', { style: S.btn, disabled: busy, onClick: launch }, busy ? '启动中…' : '＋ 用 Chrome 拉起新实例'),
+          h(
+            'button',
+            { style: S.btn, disabled: busy, onClick: launch },
+            busy ? '处理中…' : running ? '打开已在跑的实例' : '＋ 拉起 DSH web 实例',
+          ),
         ),
-        h('div', { style: S.hint }, '每个实例独立 DSH_HOME / DSH_SOMA_DIR / 端口（19000+），和当前 DSH 互不干扰；进程脱离宿主，宿主重启不影响它。'),
+        h('div', { style: S.hint }, '单实例上限：只保留一个 DSH web 端（独立 DSH_HOME / DSH_SOMA_DIR / 端口 19000+）。已经有在跑的时候，这个按钮只会打开它，不会新建——所以不会越点越占内存。'),
         msg ? h('div', { style: S.msg }, msg) : null,
         rows.length === 0
           ? h('div', { style: S.empty }, '还没有实例。点上面的按钮拉一个。')

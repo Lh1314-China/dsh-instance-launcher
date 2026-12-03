@@ -43,6 +43,19 @@ const TEXT_OUTPUT = {
 
 const INSTANCE_NAME_RE = /^[a-zA-Z0-9_-]{1,32}$/
 
+// 单实例上限（涵儿 2026-12-03 定）：这个插件只保留「一个」DSH web 端。
+// 已有活着的实例时，按钮只会打开它，不再新建——避免多点几下就多出几个 195MB 的进程。
+const DEFAULT_INSTANCE_NAME = 'default'
+
+/** 模块级日志：导出的函数（launchInstance 等）没有 ctx.logger，用这个，别引用 apply 里的 log。 */
+function moduleLog(m) {
+  try {
+    console.warn('[dsh-instance-launcher] ' + m)
+  } catch {
+    /* 没有 console 就算了 */
+  }
+}
+
 // 会话期内的一次性客户端凭据：每次宿主启动重新生成，注入到 boot HTML，
 // 由本插件的 client 读出后随请求发送（详见 mountRoutes 里的 clientGuard）。
 const CLIENT_TOKEN = randomBytes(32).toString('hex')
@@ -149,12 +162,54 @@ function openInChrome(url) {
 }
 
 /**
+ * 找出所有「真的活着」的实例：进程在 + 端口在听 + 有 url。
+ * 单实例上限下，正常情况下最多一个；历史遗留可能多于一个，由调用方清掉多余的。
+ */
+async function findLiveInstances(config = {}) {
+  const registry = readRegistry(config)
+  const live = []
+  for (const [nm, r] of Object.entries(registry)) {
+    if (!r || !r.pid || !r.url) continue
+    if (!processAlive(r.pid)) continue
+    if (r.port && !(await isPortListening(r.port))) continue
+    live.push({
+      name: nm,
+      pid: r.pid,
+      port: r.port,
+      url: r.url,
+      home: r.home,
+      soma: r.soma,
+      dir: r.dir,
+    })
+  }
+  return live
+}
+
+/**
  * 拉起一个隔离实例。
  * 导出以便在没有 DSH 宿主的情况下直接测试。
  * 会先把 registry 写成 starting，成功后改成 running；抛错时由调用方标 failed。
+ *
+ * 单实例上限：已经有一个活着的实例时直接复用它（opts.open !== false 就再打开一次），
+ * 不再新建；历史遗留的多余实例会被顺手停掉。
  */
 export async function launchInstance(opts = {}, config = {}) {
-  const nm = String(opts.name ?? '').trim() || 'inst-' + Date.now().toString(36)
+  const liveList = await findLiveInstances(config)
+  if (liveList.length > 0) {
+    const keep = liveList[0]
+    for (const extra of liveList.slice(1)) {
+      try {
+        await stopInstance(extra.name, config)
+        moduleLog(`单实例上限：停掉多余的实例 ${extra.name}`)
+      } catch (e) {
+        moduleLog(`单实例上限：停不掉 ${extra.name}：${e instanceof Error ? e.message : String(e)}`)
+      }
+    }
+    const openedInChrome = opts.open === false ? false : openInChrome(keep.url)
+    return { ...keep, openedInChrome, reused: true }
+  }
+
+  const nm = String(opts.name ?? '').trim() || DEFAULT_INSTANCE_NAME
   if (!INSTANCE_NAME_RE.test(nm)) {
     throw new Error('实例名只能使用字母、数字、下划线、连字符，长度 1-32')
   }
@@ -312,12 +367,12 @@ export function apply(ctx, config = {}) {
     {
       name: 'instance_launch',
       description:
-        '拉起一个隔离的 DSH web 实例：独立 DSH_HOME、独立 DSH_SOMA_DIR、自动分配 19000+ 端口，返回带 token 的地址。服务进程脱离宿主，宿主重启不影响它。',
+        '拉起（或复用）那一个隔离的 DSH web 实例：独立 DSH_HOME、独立 DSH_SOMA_DIR、自动分配 19000+ 端口，返回带 token 的地址。单实例上限——已有活着的实例时直接复用并打开它，不再新建。服务进程脱离宿主，宿主重启不影响它。',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
-          name: { type: 'string', description: '实例名（字母数字下划线连字符，≤32）；不填自动生成' },
+          name: { type: 'string', description: '实例名（默认 default）；单实例上限下，已有活实例时这个参数会被忽略' },
           port: { type: 'number', description: '指定端口（默认 19000-19999 自动找空闲）' },
         },
         required: [],
@@ -327,10 +382,10 @@ export function apply(ctx, config = {}) {
       async execute(args = {}) {
         try {
           const r = await launchInstance(args, config)
-          log(`实例 ${r.name} 已启动 pid=${r.pid} port=${r.port}`)
+          log(`实例 ${r.name} ${r.reused ? '已在运行，复用' : '已启动'} pid=${r.pid} port=${r.port}`)
           return {
             text: [
-              `实例已启动：${r.name}`,
+              r.reused ? `实例已在运行，直接复用：${r.name}` : `实例已启动：${r.name}`,
               `地址：${r.url}`,
               `DSH_HOME：${r.home}`,
               `DSH_SOMA_DIR：${r.soma}`,
