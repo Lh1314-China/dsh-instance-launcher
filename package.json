@@ -1,0 +1,54 @@
+{
+  "name": "dsh-instance-launcher",
+  "version": "0.3.1",
+  "description": "一键拉起隔离的 DSH web 实例：左侧栏面板 + 拉起按钮，独立 DSH_HOME、独立 DSH_SOMA_DIR、独立端口，自动注入环境变量，用 Chrome 打开带 token 的界面。",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "instance",
+    "isolation"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "slots"
+      ]
+    }
+  },
+  "license": "MIT",
+  "author": {
+    "name": "Lh1314-China",
+    "url": "https://github.com/Lh1314-China"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lh1314-China/dsh-instance-launcher.git"
+  },
+  "homepage": "https://github.com/Lh1314-China/dsh-instance-launcher#readme",
+  "bugs": {
+    "url": "https://github.com/Lh1314-China/dsh-instance-launcher/issues"
+  }
+}
