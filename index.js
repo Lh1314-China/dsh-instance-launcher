@@ -69,6 +69,8 @@ const IDLE_MINUTES = (() => {
 
 /** 实例名 → 本轮「开始空闲」的时间戳（毫秒）。有连接就删掉。 */
 const idleSince = new Map()
+/** 实例名 → 最后一次看到它有连接的时间（用来决定保哪个）。 */
+const lastSeen = new Map()
 
 const execFileAsync = promisify(execFile)
 
@@ -90,24 +92,43 @@ export async function countEstablished(port) {
 }
 
 /**
- * 扫一遍：哪个实例已经「没人连着」超过阈值，就停掉它。
+ * 扫一遍：把「多出来的」实例按空闲时间清掉，**保底留一个**。
+ *
+ * 规则（涵儿 2026-12-03 定：只保留一个，至少保留最后在用的那个，别全关）：
+ *   · 只有 0 或 1 个活实例 → 什么都不做（绝不把唯一在用的关掉）
+ *   · 有多个 → 保留「最近有连接」的那个（没有就留最后启动的），其余连续 idleMinutes 分钟
+ *     没有连接才停掉
  * 导出便于测试；正常由 apply 里的定时器调用。
  */
 export async function sweepIdle(config = {}, idleMinutes = IDLE_MINUTES, now = Date.now()) {
   const stopped = []
-  if (!(idleMinutes > 0)) return stopped
   const live = await findLiveInstances(config)
   const liveNames = new Set(live.map((i) => i.name))
-  // registry 里已经不在的，清掉计时
   for (const nm of [...idleSince.keys()]) if (!liveNames.has(nm)) idleSince.delete(nm)
+  for (const nm of [...lastSeen.keys()]) if (!liveNames.has(nm)) lastSeen.delete(nm)
 
-  for (const inst of live) {
-    const conns = await countEstablished(inst.port)
-    if (conns < 0) continue // 探测失败：这轮不判，下一轮再说
+  // 保底：剩一个（或没有）就不动它
+  if (live.length <= 1) return stopped
+
+  const probe = []
+  for (const inst of live) probe.push({ inst, conns: await countEstablished(inst.port) })
+
+  // 有连接的都算「还在用」：刷新最后活跃时间
+  for (const { inst, conns } of probe) {
     if (conns > 0) {
+      lastSeen.set(inst.name, now)
       idleSince.delete(inst.name)
-      continue
     }
+  }
+
+  // 保住「最后在用的那个」：先看最后有连接的时间，再看启动时间
+  const score = (inst) => lastSeen.get(inst.name) ?? Date.parse(inst.startedAt || '') ?? 0
+  let keep = probe[0].inst
+  for (const { inst } of probe) if (score(inst) >= score(keep)) keep = inst
+
+  for (const { inst, conns } of probe) {
+    if (inst.name === keep.name) continue
+    if (conns > 0) continue // 还有连接：不算空闲
     if (!idleSince.has(inst.name)) {
       idleSince.set(inst.name, now)
       continue
@@ -116,8 +137,9 @@ export async function sweepIdle(config = {}, idleMinutes = IDLE_MINUTES, now = D
       try {
         await stopInstance(inst.name, config)
         idleSince.delete(inst.name)
+        lastSeen.delete(inst.name)
         stopped.push(inst.name)
-        moduleLog(`空闲 ${idleMinutes} 分钟没有连接，已自动停止实例 ${inst.name}`)
+        moduleLog(`多余实例 ${inst.name} 已空闲 ${idleMinutes} 分钟，自动停掉（保留 ${keep.name}）`)
       } catch (e) {
         moduleLog(`自动停止 ${inst.name} 失败：${e instanceof Error ? e.message : String(e)}`)
       }
@@ -257,6 +279,7 @@ async function findLiveInstances(config = {}) {
       home: r.home,
       soma: r.soma,
       dir: r.dir,
+      startedAt: r.startedAt,
     })
   }
   return live
