@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-instance-launcher
+      name: 'dsh-instance-launcher'
+      config: {}

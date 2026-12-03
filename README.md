@@ -1,0 +1,77 @@
+# dsh-instance-launcher
+
+在 DSH 里一键拉起**完全隔离**的 DSH web 实例，并自动用 Chrome 打开它的 web 端。
+
+## 功能
+
+- **左侧栏「实例」图标**：点开进入实例面板
+- **「＋ 用 Chrome 拉起新实例」**：一键拉起隔离实例 + 自动用 Chrome 打开
+- **实例列表**：状态（starting / running / failed）、端口、URL、进程存活
+- **每行「打开」「停止」**：再次打开 / 停止实例
+- **工具**（会话里也可用）：`instance_launch` / `instance_list` / `instance_stop`
+
+## 安装
+
+```bash
+dsh plugin --profile web add dsh-instance-launcher
+```
+
+装完还要在 profile 的 `cordis.patch.yml` 末尾加一条 insert——DSH 的 `plugin add` 只写依赖，不会把插件挂进加载表：
+
+```yaml
+- insert:
+    - id: dsh-instance-launcher
+      name: dsh-instance-launcher
+```
+
+然后重启那个 profile 的 web。漏了这条插件不会加载：页面没有「实例」图标，`/__instance/*` 一律 404。
+
+## 四层隔离
+
+| 维度 | 做法 |
+|---|---|
+| `DSH_HOME` | `<instancesRoot>/<name>/home` |
+| `DSH_SOMA_DIR` | `<instancesRoot>/<name>/soma` |
+| 端口 | 19000-19999 自动找空闲 |
+| 进程 | detached + unref；宿主重启/退出不影响已拉起的实例 |
+
+实例根默认 `%USERPROFILE%\dsh-instances`，可用环境变量 `DSH_INSTANCE_ROOT` 覆盖。
+
+## 配置（环境变量）
+
+| 变量 | 作用 |
+|---|---|
+| `DSH_INSTANCE_ROOT` | 实例根目录（默认 `~/dsh-instances`） |
+
+## 安全
+
+DSH 的自定义注册路由不经过内置 token 鉴权（实测：不带 cookie 访问自定义路由返回 200）。
+因此本插件自己发一个**一次性客户端凭据**：
+
+- 宿主每次启动用 `crypto.randomBytes(32)` 重新生成，不落盘、不跨重启复用；
+- 通过 `webServer.tapIndex` 注入到 `index.html` 的 boot 全局 `__INSTANCE_LAUNCHER_TOKEN__`，
+  而 `index.html` 本身受 DSH 会话保护（无 cookie 是 401）——所以能拿到凭据的只有已通过会话认证的页面；
+- 三条接口校验 `x-instance-token`，缺/错一律 401。
+
+此外：接口只由 DSH 的 webServer 暴露在 `127.0.0.1` 回环上；`exe` 固定为 DSH 自身入口
+（不接受请求参数或环境变量传入自定义程序）；传给子进程的 CLI 参数是固定白名单数组。
+
+这里没有防守「本机进程本来就能读 DSH_HOME / 改配置」这一类同权威胁——那不在插件能管的边界内。
+
+## 使用
+
+1. 重启 DSH 后，左侧栏出现「实例」图标
+2. 点开 → 「＋ 用 Chrome 拉起新实例」
+3. 等约 30 秒，Chrome 会打开新实例的 web 端
+4. 面板里可查看状态、再次打开、停止
+
+## 限制（诚实写出来）
+
+- 写死 `~/.dsh` 的其它插件不认 `DSH_HOME`，本插件只能注入已知环境变量（如 soma 的 `DSH_SOMA_DIR`）
+- `stop` 只杀本插件记录过的 PID
+- token 从实例目录下的 `web-url.txt` 读取；拿不到会报错并指向日志文件，不会假装成功
+- 需要本机安装 Chrome（`Program Files` 或 `%LOCALAPPDATA%`）
+
+## License
+
+MIT
