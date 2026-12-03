@@ -14,17 +14,20 @@
 
 ```bash
 dsh plugin --profile web add dsh-instance-launcher
+npx dsh-instance-launcher install --profile web
 ```
 
-装完还要在 profile 的 `cordis.patch.yml` 末尾加一条 insert——DSH 的 `plugin add` 只写依赖，不会把插件挂进加载表：
+第二条把本插件接进那个 profile 的加载表（往 `dsh.profile.bundles` 里加一行）。
+`dsh plugin add` 只写依赖、不做这一步；漏了它页面就没有「实例」图标，`/__instance/*` 一律 404。
 
-```yaml
-- insert:
-    - id: dsh-instance-launcher
-      name: dsh-instance-launcher
-```
+`install` 是幂等的：已经在了就原样不动，只报告。写前备份 `package.json.bak`，写完立刻重新解析复验。
+加 `--dry-run` 可以先看它打算改什么。
 
-然后重启那个 profile 的 web。漏了这条插件不会加载：页面没有「实例」图标，`/__instance/*` 一律 404。
+**`--home` 的责任边界**：install 只在你给的目录下读写 `profiles/<profile>/package.json`（和一份 `.bak`），
+**不做路径沙箱隔离**。这个参数是给「多 DSH_HOME / 隔离测试」用的，传入的路径由调用方负责——
+别指向不受信的外部目录。
+
+然后重启那个 profile 的 web / DSH。
 
 ## 单实例上限
 
