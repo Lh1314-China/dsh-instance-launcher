@@ -56,6 +56,8 @@ if (!opt.profile) {
   process.exit(2)
 }
 
+// DSH_HOME 的判定要和插件 runtime 的 dshHome() 一致（DSH_HOME 优先、回落 ~/.dsh），
+// 否则会出现「装进 A 目录、运行时去读 B 目录」这种对不上的情况。
 const home = opt.home || process.env.DSH_HOME || join(homedir(), '.dsh')
 const profileDir = resolve(home, 'profiles', opt.profile)
 const pkgPath = join(profileDir, 'package.json')

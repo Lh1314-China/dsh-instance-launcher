@@ -708,6 +708,18 @@ export function apply(ctx, config = {}) {
     log(`空闲自动关已启用：${IDLE_MINUTES} 分钟没有连接就停掉实例`)
   }
 
+  // 升级提示（砚 2026-12-03 建议）：0.3.8 起实例根不再用旧的写死路径。
+  // 旧目录里的实例本来就不再受管，这里明说一句，别让人以为它们“消失了”。
+  try {
+    const legacy = join(homedir(), 'dsh-instances')
+    const now = instancesRoot(config)
+    if (!process.env.DSH_INSTANCE_ROOT && legacy !== now && existsSync(legacy)) {
+      log(`Notice: 实例根已改为 ${now}；旧的 ${legacy} 不再使用，遗留实例不受本插件管理，需要的话手动清理`)
+    }
+  } catch {
+    /* 提示失败不影响主流程 */
+  }
+
   ctx.effect(() => {
     for (const t of tools) {
       const dispose = ctx.tools.register(t)

@@ -64,7 +64,9 @@ npx dsh-instance-launcher install --profile web
 | 进程 | detached + unref；宿主重启/退出不影响已拉起的实例 |
 
 实例根默认 `<DSH_HOME>/dsh-instances`——**每个 DSH 各自一份**，两个 DSH 不会共用实例表。
-可用环境变量 `DSH_INSTANCE_ROOT` 覆盖。
+
+`DSH_INSTANCE_ROOT` 仍然可以覆盖它，但要理解它的语义：**设了它就绕过「跟随 DSH_HOME」的自动隔离**，
+实例根变成你指定的那一个，多个 DSH 是否隔离由调用方自己保证（测试/特殊布置用，平时别设）。
 
 ## 配置（环境变量）
 
