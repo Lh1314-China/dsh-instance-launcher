@@ -165,6 +165,9 @@ window.__ModuleLoader__.load({
                     h('span', { style: S.name }, r.name),
                     h('span', { style: S.meta }, '端口 ' + r.port),
                     h('span', { style: S.meta }, r.alive ? '运行中' : '进程不在了'),
+                    r.idle
+                      ? h('span', { style: S.meta }, `空闲 ${r.idle.idleMinutes} 分钟，${r.idle.autoStopIn} 分钟后自动关`)
+                      : null,
                   ),
                   r.url ? h('div', { style: S.url }, h('a', { href: r.url, target: '_blank', rel: 'noopener', style: S.link }, r.url)) : null,
                   r.error ? h('div', { style: S.err }, r.error) : null,

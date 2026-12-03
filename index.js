@@ -22,7 +22,8 @@
 //   · 实例的 exe 固定为当前运行的这个 DSH（process.execPath），不接受外部传入自定义程序
 //   · token 从 <dir>/web-url.txt 读；拿不到就报错并指向 web-err.txt，不假装成功
 
-import { spawn } from 'node:child_process'
+import { spawn, execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { randomBytes } from 'node:crypto'
 import { openSync, closeSync, mkdirSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
@@ -54,6 +55,82 @@ function moduleLog(m) {
   } catch {
     /* 没有 console 就算了 */
   }
+}
+
+// ── 空闲自动关（涵儿 2026-12-03 定：没用就自动关，别白占内存）──────────────
+// 判断「有人在用」的方式：那个实例端口上还有没有 ESTABLISHED 连接。
+// 页面开着 → 浏览器和 DSH web 之间一直有连接；页面关了 → 连接断开、计数回 0。
+// 连续 IDLE_MINUTES 分钟 0 连接就停掉它（只杀 registry 里记录过的 PID）。
+const IDLE_MINUTES = (() => {
+  const raw = Number(process.env.DSH_INSTANCE_IDLE_MIN)
+  if (Number.isFinite(raw) && raw >= 0) return raw
+  return 30
+})()
+
+/** 实例名 → 本轮「开始空闲」的时间戳（毫秒）。有连接就删掉。 */
+const idleSince = new Map()
+
+const execFileAsync = promisify(execFile)
+
+/** 数一下这个端口上还有几条 ESTABLISHED；探测失败返回 -1（不拿失败当空闲）。 */
+export async function countEstablished(port) {
+  try {
+    const { stdout } = await execFileAsync('netstat', ['-ano', '-p', 'tcp'], { windowsHide: true, timeout: 8000 })
+    let n = 0
+    for (const line of String(stdout).split(/\r?\n/)) {
+      if (!line.includes('ESTABLISHED')) continue
+      const cols = line.trim().split(/\s+/)
+      const local = cols[1] || ''
+      if (local.endsWith(':' + port)) n += 1
+    }
+    return n
+  } catch {
+    return -1
+  }
+}
+
+/**
+ * 扫一遍：哪个实例已经「没人连着」超过阈值，就停掉它。
+ * 导出便于测试；正常由 apply 里的定时器调用。
+ */
+export async function sweepIdle(config = {}, idleMinutes = IDLE_MINUTES, now = Date.now()) {
+  const stopped = []
+  if (!(idleMinutes > 0)) return stopped
+  const live = await findLiveInstances(config)
+  const liveNames = new Set(live.map((i) => i.name))
+  // registry 里已经不在的，清掉计时
+  for (const nm of [...idleSince.keys()]) if (!liveNames.has(nm)) idleSince.delete(nm)
+
+  for (const inst of live) {
+    const conns = await countEstablished(inst.port)
+    if (conns < 0) continue // 探测失败：这轮不判，下一轮再说
+    if (conns > 0) {
+      idleSince.delete(inst.name)
+      continue
+    }
+    if (!idleSince.has(inst.name)) {
+      idleSince.set(inst.name, now)
+      continue
+    }
+    if (now - idleSince.get(inst.name) >= idleMinutes * 60000) {
+      try {
+        await stopInstance(inst.name, config)
+        idleSince.delete(inst.name)
+        stopped.push(inst.name)
+        moduleLog(`空闲 ${idleMinutes} 分钟没有连接，已自动停止实例 ${inst.name}`)
+      } catch (e) {
+        moduleLog(`自动停止 ${inst.name} 失败：${e instanceof Error ? e.message : String(e)}`)
+      }
+    }
+  }
+  return stopped
+}
+
+/** 给面板/工具看的空闲信息。 */
+function idleInfo(name, idleMinutes) {
+  if (!idleMinutes || !idleSince.has(name)) return null
+  const mins = Math.floor((Date.now() - idleSince.get(name)) / 60000)
+  return { idleMinutes: mins, autoStopIn: Math.max(0, idleMinutes - mins) }
 }
 
 // 会话期内的一次性客户端凭据：每次宿主启动重新生成，注入到 boot HTML，
@@ -329,6 +406,8 @@ export function listInstances(config = {}) {
       alive: r.pid ? processAlive(r.pid) : false,
       startedAt: r.startedAt,
       error: r.error,
+      idle: idleInfo(nm, IDLE_MINUTES),
+      autoStopMinutes: IDLE_MINUTES,
     })
   }
   return rows
@@ -580,6 +659,20 @@ export function apply(ctx, config = {}) {
     )
 
     return ds
+  }
+
+  // 空闲自动关（涵儿 2026-12-03 定：没用就自动关，别白占内存）。
+  // 每 60 秒扫一次：实例端口上连续 IDLE_MINUTES 分钟没有 ESTABLISHED 连接 → 停掉。
+  // 设 DSH_INSTANCE_IDLE_MIN=0 可关掉这个行为。
+  if (IDLE_MINUTES > 0) {
+    const idleTimer = setInterval(() => {
+      void sweepIdle(config, IDLE_MINUTES).catch((e) =>
+        log('空闲扫描失败：' + (e instanceof Error ? e.message : String(e))),
+      )
+    }, 60000)
+    idleTimer.unref?.()
+    ctx.effect(() => () => clearInterval(idleTimer))
+    log(`空闲自动关已启用：${IDLE_MINUTES} 分钟没有连接就停掉实例`)
   }
 
   ctx.effect(() => {

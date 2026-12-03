@@ -35,7 +35,17 @@ dsh plugin --profile web add dsh-instance-launcher
 - 想重来：面板里点「停止」，再点按钮会重新拉一个；
 - 顺手把 registry 里历史遗留的多余实例停掉。
 
-一个 web 实例约 200MB（纯服务端，不含 Chrome）。它 detach 出来，宿主退出也不会自己退，所以要关就手动点「停止」。
+一个 web 实例约 200MB（纯服务端，不含 Chrome）。它 detach 出来，宿主退出也不会自己退。
+
+## 空闲自动关
+
+「没人用」的判断标准是：实例端口上还有没有 ESTABLISHED 连接。
+
+- 页面开着 → 浏览器和 DSH web 之间一直有连接 → 算在用；
+- 页面关了 → 连接断开、计数回 0；
+- 连续 **30 分钟** 没有连接 → 自动停掉这个实例（默认值，`DSH_INSTANCE_IDLE_MIN` 可改，`0` 关闭）。
+
+所以不用惦记手动关：关掉页面走开，半小时后它自己就退了。
 
 ## 四层隔离
 
@@ -53,6 +63,7 @@ dsh plugin --profile web add dsh-instance-launcher
 | 变量 | 作用 |
 |---|---|
 | `DSH_INSTANCE_ROOT` | 实例根目录（默认 `~/dsh-instances`） |
+| `DSH_INSTANCE_IDLE_MIN` | 空闲自动关的分钟数（默认 30；设 `0` 关闭这个行为） |
 
 ## 安全
 
