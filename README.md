@@ -35,7 +35,8 @@ npx dsh-instance-launcher install --profile web
 
 - 已经有活着的实例时，按钮/工具只打开它，不再新建——点几次都不会多出进程；
 - 实例名固定 `default`；
-- 想重来：面板里点「停止」，再点按钮会重新拉一个；
+- 想重来：面板里点「停止」——默认会把该实例的 `home/soma` 目录一起删掉，再点按钮就是全新一份；
+  想保留目录就传 `keepHome=true`（工具）或 `/__instance/stop?keep=1`（HTTP）。
 - 顺手把 registry 里历史遗留的多余实例停掉。
 
 一个 web 实例约 200MB（纯服务端，不含 Chrome）。它 detach 出来，宿主退出也不会自己退。
@@ -75,6 +76,14 @@ npx dsh-instance-launcher install --profile web
 | `DSH_INSTANCE_ROOT` | 实例根目录（默认 `<DSH_HOME>/dsh-instances`） |
 | `DSH_INSTANCE_IDLE_MIN` | 空闲自动关的分钟数（默认 30；设 `0` 关闭这个行为） |
 
+行配置（`Config.listConfigs` 可见）：
+
+| 字段 | 默认 | 作用 |
+|---|---|---|
+| `instancesRoot` | `''` | 留空 = `<DSH_HOME>/dsh-instances` |
+| `idleMinutes` | `30` | 空闲自动关；`0` 关闭 |
+| `purgeOnStop` | `true` | 停止时删除实例 `home/soma`；设 false 保留 |
+
 ## 安全
 
 DSH 的自定义注册路由不经过内置 token 鉴权（实测：不带 cookie 访问自定义路由返回 200）。
@@ -102,8 +111,8 @@ DSH 的自定义注册路由不经过内置 token 鉴权（实测：不带 cooki
 
 ## 限制（诚实写出来）
 
-- 写死 `~/.dsh` 的其它插件不认 `DSH_HOME`，本插件只能注入已知环境变量（如 soma 的 `DSH_SOMA_DIR`）
-- `stop` 只杀本插件记录过的 PID
+- 写死 `~/.dsh` 的其它插件不认 `DSH_HOME`，本插件只能注入已知环境变量（如 soma 的 `DSH_SOMA_DIR`）。`dsh-yebian` 0.2.2 起已改为跟随 `DSH_HOME`。
+- `stop` 只杀本插件记录过的 PID；默认会删实例目录，删不掉会明确报 `purgeError`，不假装成功
 - token 从实例目录下的 `web-url.txt` 读取；拿不到会报错并指向日志文件，不会假装成功
 - 需要本机安装 Chrome（`Program Files` 或 `%LOCALAPPDATA%`）
 

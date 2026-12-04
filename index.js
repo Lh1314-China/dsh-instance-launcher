@@ -25,13 +25,31 @@
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { randomBytes } from 'node:crypto'
-import { openSync, closeSync, mkdirSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { join, dirname } from 'node:path'
+import { openSync, closeSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { join, dirname, resolve, sep } from 'node:path'
 import { homedir } from 'node:os'
 import net from 'node:net'
 
 export const name = 'dsh-instance-launcher'
 export const inject = ['tools']
+
+let Schema = null
+try {
+  const mod = await import('@deepseek-ai/schemastery')
+  Schema = mod.default ?? mod
+} catch {
+  Schema = null
+}
+
+/**
+ * 行配置（可投影到设置页/Config.listConfigs）。
+ * 注意：不是实例自己的配置；实例内部的 DSH_HOME 仍由 launcher 注入。
+ */
+export const Config = Schema ? Schema.object({
+  instancesRoot: Schema.string().default('').description('实例根目录；留空 = <DSH_HOME>/dsh-instances'),
+  idleMinutes: Schema.natural().default(30).description('空闲多少分钟自动停止多余实例；0 关闭'),
+  purgeOnStop: Schema.boolean().default(true).description('停止实例时删除它的 home/soma 目录；默认开'),
+}) : undefined
 
 const TEXT_OUTPUT = {
   schema: {
@@ -426,8 +444,17 @@ export async function launchInstance(opts = {}, config = {}) {
   return { name: nm, pid: child.pid, port, url, home, soma: somaDir, dir, openedInChrome }
 }
 
+/** 行配置优先，环境变量 DSH_INSTANCE_IDLE_MIN 仍可压过它（0 = 关闭）。 */
+function idleMinutesFor(config = {}) {
+  const envRaw = process.env.DSH_INSTANCE_IDLE_MIN
+  if (envRaw !== undefined && envRaw !== '') return IDLE_MINUTES
+  const v = Number(config.idleMinutes)
+  return Number.isFinite(v) && v >= 0 ? v : IDLE_MINUTES
+}
+
 export function listInstances(config = {}) {
   const registry = readRegistry(config)
+  const idleMinutes = idleMinutesFor(config)
   const rows = []
   for (const [nm, r] of Object.entries(registry)) {
     rows.push({
@@ -439,14 +466,14 @@ export function listInstances(config = {}) {
       alive: r.pid ? processAlive(r.pid) : false,
       startedAt: r.startedAt,
       error: r.error,
-      idle: idleInfo(nm, IDLE_MINUTES),
-      autoStopMinutes: IDLE_MINUTES,
+      idle: idleInfo(nm, idleMinutes),
+      autoStopMinutes: idleMinutes,
     })
   }
   return rows
 }
 
-export async function stopInstance(nm, config = {}) {
+export async function stopInstance(nm, config = {}, opts = {}) {
   const registry = readRegistry(config)
   const r = registry[nm]
   if (!r) throw new Error('没有这个实例：' + nm)
@@ -459,9 +486,35 @@ export async function stopInstance(nm, config = {}) {
   } catch {
     killed = false
   }
+
+  const purge = opts.purge !== undefined ? Boolean(opts.purge) : (config.purgeOnStop !== false)
+  let purged = false
+  let purgeError = ''
+  if (purge) {
+    const root = resolve(instancesRoot(config))
+    const dir = resolve(String(r.dir || ''))
+    const inside = dir.startsWith(root + sep)
+    if (!inside) {
+      purgeError = '拒绝删除：实例目录不在实例根下（' + dir + '）'
+    } else {
+      // Windows 上子进程可能还握着文件；短重试，不静默吞掉失败。
+      for (let i = 0; i < 3; i += 1) {
+        try {
+          rmSync(dir, { recursive: true, force: true })
+          purged = true
+          purgeError = ''
+          break
+        } catch (e) {
+          purgeError = e instanceof Error ? e.message : String(e)
+          await sleep(200)
+        }
+      }
+    }
+  }
+
   delete registry[nm]
   writeRegistry(registry, config)
-  return { name: nm, pid: r.pid, killed }
+  return { name: nm, pid: r.pid, killed, purged, purgeError }
 }
 
 export function apply(ctx, config = {}) {
@@ -541,12 +594,13 @@ export function apply(ctx, config = {}) {
     },
     {
       name: 'instance_stop',
-      description: '停止一个由本插件拉起的 DSH web 实例（只杀自己记录过的进程）。',
+      description: '停止一个由本插件拉起的 DSH web 实例（只杀自己记录过的进程）。默认连它的 home/soma 目录一起删掉；传 keepHome=true 可保留目录。',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
           name: { type: 'string', description: '实例名' },
+          keepHome: { type: 'boolean', description: '保留实例目录（默认 false = 停止后删除）' },
         },
         required: ['name'],
       },
@@ -554,8 +608,9 @@ export function apply(ctx, config = {}) {
       isConcurrencySafe: () => false,
       async execute(args = {}) {
         try {
-          const r = await stopInstance(String(args.name ?? ''), config)
-          return { text: `已停止 ${r.name}（pid ${r.pid}${r.killed ? '' : '，进程本来就不在了'}）` }
+          const r = await stopInstance(String(args.name ?? ''), config, { purge: args.keepHome !== true })
+          const tail = r.purged ? '，目录已删除' : (r.purgeError ? '，目录未删：' + r.purgeError : '，目录保留')
+          return { text: `已停止 ${r.name}（pid ${r.pid}${r.killed ? '' : '，进程本来就不在了'}）${tail}` }
         } catch (e) {
           return { text: '停止失败：' + (e instanceof Error ? e.message : String(e)) }
         }
@@ -682,7 +737,8 @@ export function apply(ctx, config = {}) {
           try {
             const url = new URL(req.url ?? '/', 'http://localhost')
             const nm = String(url.searchParams.get('name') ?? '').trim()
-            const r = await stopInstance(nm, config)
+            const keepHome = url.searchParams.get('keep') === '1'
+            const r = await stopInstance(nm, config, { purge: !keepHome })
             return send(res, { ok: true, ...r })
           } catch (e) {
             return deny(res, String(e?.message ?? e), 500)
@@ -697,15 +753,16 @@ export function apply(ctx, config = {}) {
   // 空闲自动关（涵儿 2026-12-03 定：没用就自动关，别白占内存）。
   // 每 60 秒扫一次：实例端口上连续 IDLE_MINUTES 分钟没有 ESTABLISHED 连接 → 停掉。
   // 设 DSH_INSTANCE_IDLE_MIN=0 可关掉这个行为。
-  if (IDLE_MINUTES > 0) {
+  const idleMinutes = idleMinutesFor(config)
+  if (idleMinutes > 0) {
     const idleTimer = setInterval(() => {
-      void sweepIdle(config, IDLE_MINUTES).catch((e) =>
+      void sweepIdle(config, idleMinutes).catch((e) =>
         log('空闲扫描失败：' + (e instanceof Error ? e.message : String(e))),
       )
     }, 60000)
     idleTimer.unref?.()
     ctx.effect(() => () => clearInterval(idleTimer))
-    log(`空闲自动关已启用：${IDLE_MINUTES} 分钟没有连接就停掉实例`)
+    log(`空闲自动关已启用：${idleMinutes} 分钟没有连接就停掉实例`)
   }
 
   // 升级提示（砚 2026-12-03 建议）：0.3.8 起实例根不再用旧的写死路径。
