@@ -25,7 +25,7 @@
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { randomBytes } from 'node:crypto'
-import { openSync, closeSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { openSync, closeSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync, realpathSync } from 'node:fs'
 import { join, dirname, resolve, sep } from 'node:path'
 import { homedir } from 'node:os'
 import net from 'node:net'
@@ -48,7 +48,7 @@ try {
 export const Config = Schema ? Schema.object({
   instancesRoot: Schema.string().default('').description('实例根目录；留空 = <DSH_HOME>/dsh-instances'),
   idleMinutes: Schema.natural().default(30).description('空闲多少分钟自动停止多余实例；0 关闭'),
-  purgeOnStop: Schema.boolean().default(true).description('停止实例时删除它的 home/soma 目录；默认开'),
+  purgeOnStop: Schema.boolean().default(false).description('停止时删除实例 home/soma；默认 false，显式开启才删'),
 }) : undefined
 
 const TEXT_OUTPUT = {
@@ -487,26 +487,40 @@ export async function stopInstance(nm, config = {}, opts = {}) {
     killed = false
   }
 
-  const purge = opts.purge !== undefined ? Boolean(opts.purge) : (config.purgeOnStop !== false)
+  // 默认保留目录；只有显式 purge:true（或行配置 purgeOnStop:true）才删。
+  const purge = opts.purge === true || (opts.purge === undefined && config.purgeOnStop === true)
   let purged = false
   let purgeError = ''
   if (purge) {
-    const root = resolve(instancesRoot(config))
-    const dir = resolve(String(r.dir || ''))
-    const inside = dir.startsWith(root + sep)
-    if (!inside) {
-      purgeError = '拒绝删除：实例目录不在实例根下（' + dir + '）'
+    const rootAbs = resolve(instancesRoot(config))
+    const dirAbs = resolve(String(r.dir || ''))
+    let rootReal = rootAbs
+    let dirReal = dirAbs
+    try { rootReal = realpathSync.native(rootAbs) } catch { /* root 可能还没建 */ }
+    try { dirReal = realpathSync.native(dirAbs) } catch { /* 目录可能已不在 */ }
+    const expectedReal = (() => {
+      try { return realpathSync.native(join(rootAbs, nm)) } catch { return join(rootAbs, nm) }
+    })()
+    const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p)
+    const rootN = norm(rootReal)
+    const dirN = norm(dirReal)
+    const expectedN = norm(expectedReal)
+    // 先解析 junction/symlink，再比真实路径；同时要求就是 <root>/<name>，不接受 registry 里塞别的目录。
+    const inside = dirN.startsWith(rootN + sep) && dirN !== rootN
+    const exact = dirN === expectedN
+    if (!inside || !exact) {
+      purgeError = '拒绝删除：实例目录解析后不在 <instancesRoot>/<name>（' + dirReal + '）'
     } else {
       // Windows 上子进程可能还握着文件；短重试，不静默吞掉失败。
-      for (let i = 0; i < 3; i += 1) {
+      for (let i = 0; i < 5; i += 1) {
         try {
-          rmSync(dir, { recursive: true, force: true })
+          rmSync(dirReal, { recursive: true, force: true })
           purged = true
           purgeError = ''
           break
         } catch (e) {
           purgeError = e instanceof Error ? e.message : String(e)
-          await sleep(200)
+          await sleep(250)
         }
       }
     }
@@ -594,13 +608,13 @@ export function apply(ctx, config = {}) {
     },
     {
       name: 'instance_stop',
-      description: '停止一个由本插件拉起的 DSH web 实例（只杀自己记录过的进程）。默认连它的 home/soma 目录一起删掉；传 keepHome=true 可保留目录。',
+      description: '停止一个由本插件拉起的 DSH web 实例（只杀自己记录过的进程）。默认保留实例目录；只有 purge=true 才删除。',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
           name: { type: 'string', description: '实例名' },
-          keepHome: { type: 'boolean', description: '保留实例目录（默认 false = 停止后删除）' },
+          purge: { type: 'boolean', description: '删除实例目录（默认 false = 保留）' },
         },
         required: ['name'],
       },
@@ -608,7 +622,7 @@ export function apply(ctx, config = {}) {
       isConcurrencySafe: () => false,
       async execute(args = {}) {
         try {
-          const r = await stopInstance(String(args.name ?? ''), config, { purge: args.keepHome !== true })
+          const r = await stopInstance(String(args.name ?? ''), config, { purge: args.purge === true })
           const tail = r.purged ? '，目录已删除' : (r.purgeError ? '，目录未删：' + r.purgeError : '，目录保留')
           return { text: `已停止 ${r.name}（pid ${r.pid}${r.killed ? '' : '，进程本来就不在了'}）${tail}` }
         } catch (e) {
@@ -737,8 +751,8 @@ export function apply(ctx, config = {}) {
           try {
             const url = new URL(req.url ?? '/', 'http://localhost')
             const nm = String(url.searchParams.get('name') ?? '').trim()
-            const keepHome = url.searchParams.get('keep') === '1'
-            const r = await stopInstance(nm, config, { purge: !keepHome })
+            const purge = url.searchParams.get('purge') === '1'
+            const r = await stopInstance(nm, config, { purge })
             return send(res, { ok: true, ...r })
           } catch (e) {
             return deny(res, String(e?.message ?? e), 500)

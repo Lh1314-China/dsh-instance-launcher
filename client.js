@@ -159,6 +159,7 @@ window.__ModuleLoader__.load({
       const stop = async (nm) => {
         const d = await jpost(API_STOP + '?name=' + encodeURIComponent(nm))
         if (!d.ok) setMsg('停止失败：' + (d.error || '未知错误'))
+        else setMsg('已停止；目录保留。要连目录一起删，请用 purge=true（工具）或 ?purge=1（HTTP）。')
         refresh()
       }
 
