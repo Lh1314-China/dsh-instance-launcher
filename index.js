@@ -220,7 +220,7 @@ function readRegistry(config = {}) {
   registryReadFailed = false
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      return JSON.parse(readFileSync(p, 'utf8'))
+      return normalizeRegistry(JSON.parse(readFileSync(p, 'utf8')))
     } catch (e) {
       if (!existsSync(p)) return {}
       // 存在但读不懂：可能是另一台宿主正在换写（或换写中断）。等 60ms 再读一次。
@@ -262,6 +262,56 @@ function writeRegistry(reg, config = {}) {
       /* 清不掉临时文件不影响主流程 */
     }
     throw e
+  }
+}
+
+/** 去掉 URL 里的 token：registry 不存凭据，打开时再从 web-url.txt 现读。 */
+export function stripTokenFromUrl(u) {
+  if (!u) return u
+  const s = String(u)
+  if (!/[?&]token=/i.test(s)) return s
+  try {
+    const parsed = new URL(s)
+    parsed.searchParams.delete('token')
+    return parsed.toString()
+  } catch {
+    // 不是合法 URL：退回正则，至少别把 token 留在里面
+    return s.replace(/([?&])token=[^&\s]*/i, '').replace(/[?&]$/, '')
+  }
+}
+
+/** registry 里旧条目可能带 token：读到就地剥掉，下一次写回就干净了。 */
+function normalizeRegistry(reg) {
+  for (const r of Object.values(reg || {})) {
+    if (r && typeof r.url === 'string') r.url = stripTokenFromUrl(r.url)
+  }
+  return reg
+}
+
+/** 打开一个实例要用的带 token 地址：token 从实例目录里的 web-url.txt 现读。 */
+function openUrlFor(r) {
+  if (!r) return null
+  const base = stripTokenFromUrl(r.url) || (r.port ? `http://127.0.0.1:${r.port}/` : '')
+  if (!base) return null
+  const candidates = [r.outFile, r.dir ? join(r.dir, 'web-url.txt') : null].filter(Boolean)
+  for (const f of candidates) {
+    try {
+      const m = readFileSync(f, 'utf8').match(/token=([^&\s"'<>]+)/)
+      if (m) return base + (base.includes('?') ? '&' : '?') + 'token=' + m[1]
+    } catch {
+      /* 换下一个候选 */
+    }
+  }
+  return base
+}
+
+/** 读文件最后 n 行（日志尾巴）。 */
+function tailLines(file, n = 20) {
+  try {
+    const text = readFileSync(file, 'utf8')
+    return text.split(/\r?\n/).filter((x) => x !== '').slice(-n)
+  } catch {
+    return []
   }
 }
 
@@ -461,10 +511,11 @@ async function findLiveInstances(config = {}, { verify = false } = {}) {
     // 复用前再确认一次页面真的能服务：pid 会被系统重用，端口也可能被别的进程占着。
     // 实例主线程忙（建索引/大文件）时单次请求可能超时，给两次机会，避免把活实例误判成死的。
     if (verify) {
-      let ok = await tokenWorks(r.url, 3500)
+      const checkUrl = openUrlFor(r)
+      let ok = checkUrl ? await tokenWorks(checkUrl, 3500) : false
       if (!ok) {
         await sleep(700)
-        ok = await tokenWorks(r.url, 3500)
+        ok = checkUrl ? await tokenWorks(checkUrl, 3500) : false
       }
       if (!ok) continue
     }
@@ -473,6 +524,7 @@ async function findLiveInstances(config = {}, { verify = false } = {}) {
       pid: r.pid,
       port: r.port,
       url: r.url,
+      openUrl: openUrlFor(r),
       home: r.home,
       soma: r.soma,
       dir: r.dir,
@@ -496,7 +548,7 @@ async function findUnresponsive(config = {}) {
     if (r.hostId && r.hostId !== HOST_ID) continue
     if (!processAlive(r.pid)) continue
     if (!(r.port && (await isPortListening(r.port)))) continue
-    if (await tokenWorks(r.url, 3500)) continue
+    if (await tokenWorks(openUrlFor(r), 3500)) continue
     out.push({ name: nm, pid: r.pid, port: r.port, url: r.url })
   }
   return out
@@ -518,8 +570,13 @@ const LAUNCH_QUEUE_MAX = 3
 const LAUNCH_FAIL_COOLDOWN_MS = 1500
 let launchPending = 0
 let cooldownUntil = 0
+/** 同一个 name 的在飞 launch：连点共享同一个 promise。 */
+const launchInflight = new Map()
 
 export function launchInstance(opts = {}, config = {}) {
+  const nmKey = String(opts.name ?? '').trim() || DEFAULT_INSTANCE_NAME
+  // 同一个 name 连点：共享同一个 promise，不再排队 3 个 120 秒的尝试
+  if (launchInflight.has(nmKey)) return launchInflight.get(nmKey)
   if (launchPending >= LAUNCH_QUEUE_MAX) {
     return Promise.reject(new Error(`启动队列已满（最多 ${LAUNCH_QUEUE_MAX} 个在排），稍后再试`))
   }
@@ -532,6 +589,11 @@ export function launchInstance(opts = {}, config = {}) {
     () => undefined,
     () => undefined,
   )
+  launchInflight.set(nmKey, run)
+  const cleanup = () => {
+    if (launchInflight.get(nmKey) === run) launchInflight.delete(nmKey)
+  }
+  run.then(cleanup, cleanup)
   return run
 }
 
@@ -562,7 +624,7 @@ async function launchInstanceNow(opts = {}, config = {}) {
         moduleLog(`单实例上限：停不掉 ${extra.name}：${e instanceof Error ? e.message : String(e)}`)
       }
     }
-    const openedInChrome = opts.open === false ? false : openInChrome(keep.url)
+    const openedInChrome = opts.open === false ? false : openInChrome(keep.openUrl || openUrlFor(keep))
     return { ...keep, openedInChrome, reused: true }
   }
 
@@ -745,6 +807,7 @@ async function launchInstanceNow(opts = {}, config = {}) {
   }
 
   const registry = readRegistry(config)
+  const publicUrl = url ? stripTokenFromUrl(url) : null
   registry[nm] = {
     name: nm,
     hostId: HOST_ID,
@@ -753,7 +816,8 @@ async function launchInstanceNow(opts = {}, config = {}) {
     pid: url ? child.pid : null,
     failedPid: url ? undefined : child.pid,
     port,
-    url,
+    // registry 不存 token：只留 base URL，打开时从 outFile 现读（token 文件是 dsh 自己写的）
+    url: publicUrl,
     home,
     soma: somaDir,
     dir,
@@ -764,7 +828,15 @@ async function launchInstanceNow(opts = {}, config = {}) {
       ? undefined
       : '启动失败：' + (spawnError instanceof Error ? spawnError.message : '120 秒内没拿到 token') + describeTail(errPath),
   }
-  writeRegistry(registry, config)
+  try {
+    writeRegistry(registry, config)
+  } catch (e) {
+    // 进程已经起来、token 也拿到了：写入失败不能悄悄吞，否则留下一个「看不见的孤儿」
+    throw new Error(
+      `实例 ${nm} 已经起来（pid ${child.pid}, port ${port}），但 registry 写入失败：` +
+        `${e instanceof Error ? e.message : String(e)}。先手动记下这组 pid/端口，修好 instances.json 再回来。`,
+    )
+  }
 
   if (!url) {
     throw new Error(
@@ -779,7 +851,19 @@ async function launchInstanceNow(opts = {}, config = {}) {
   // 默认用 Chrome 打开（涵儿要的「一键拉起新 Chrome 的 DSH web 端」）
   const openedInChrome = opts.open === false ? false : openInChrome(url)
 
-  return { name: nm, pid: child.pid, port, url, home, soma: somaDir, dir, outFile: outPath, errFile: errPath, openedInChrome }
+  return {
+    name: nm,
+    pid: child.pid,
+    port,
+    url: publicUrl,
+    openUrl: url,
+    home,
+    soma: somaDir,
+    dir,
+    outFile: outPath,
+    errFile: errPath,
+    openedInChrome,
+  }
 }
 
 /**
@@ -823,6 +907,7 @@ export function listInstances(config = {}) {
   const idleMinutes = idleMinutesFor(config)
   const rows = []
   for (const [nm, r] of Object.entries(registry)) {
+    const startedMs = Date.parse(String(r.startedAt || '')) || null
     rows.push({
       name: nm,
       status: r.status || 'unknown',
@@ -831,7 +916,10 @@ export function listInstances(config = {}) {
       url: r.url ?? null,
       alive: r.pid ? processAlive(r.pid) : false,
       hostId: r.hostId ?? null,
+      foreign: Boolean(r.hostId && r.hostId !== HOST_ID),
       startedAt: r.startedAt,
+      uptimeSec: startedMs ? Math.max(0, Math.round((Date.now() - startedMs) / 1000)) : null,
+      tokenFile: r.outFile ?? (r.dir ? join(r.dir, 'web-url.txt') : null),
       outFile: r.outFile ?? null,
       errFile: r.errFile ?? null,
       error: r.error,
@@ -842,18 +930,73 @@ export function listInstances(config = {}) {
   return rows
 }
 
+/** 进程常驻内存（MB，尽力而为）：Windows 用 tasklist，其它平台读 /proc。 */
+export async function processMemoryMB(pid) {
+  if (!pid) return null
+  try {
+    if (process.platform === 'win32') {
+      const { stdout } = await execFileAsync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], {
+        windowsHide: true,
+        timeout: 4000,
+      })
+      const m = String(stdout).match(/"[^"]*","\d+","[^"]*","\d+","([\d,.]+) K"/)
+      if (m) return Math.round(Number(m[1].replace(/[,.]/g, '')) / 1024)
+      return null
+    }
+    const raw = readFileSync(`/proc/${pid}/statm`, 'utf8').split(/\s+/)
+    const pages = Number(raw[1])
+    return Number.isFinite(pages) ? Math.round((pages * 4096) / 1024 / 1024) : null
+  } catch {
+    return null
+  }
+}
+
+/** 面板用：列表 + 内存（多一次 tasklist，只在刷新时跑）。 */
+export async function listInstancesInfo(config = {}) {
+  const rows = listInstances(config)
+  return Promise.all(rows.map(async (row) => ({ ...row, memMB: row.alive ? await processMemoryMB(row.pid) : null })))
+}
+
+/** 打开一个实例：token 从实例目录现读，Chrome 打不开就把地址返回给调用方。dry=true 只取地址不打开。 */
+export function openInstance(nm, config = {}, { dry = false } = {}) {
+  const r = readRegistry(config)[nm]
+  if (!r) throw new Error('没有这个实例：' + nm)
+  const openUrl = openUrlFor(r)
+  if (!openUrl) throw new Error(`实例 ${nm} 还没有可用的地址（可能没启动成功）`)
+  return { name: nm, url: openUrl, openedInChrome: dry ? false : openInChrome(openUrl) }
+}
+
+/** 重启：先停（保留目录），再按同名拉起；等子进程退干净一点再起，避免端口打架。 */
+export async function restartInstance(nm, config = {}, opts = {}) {
+  const row = listInstances(config).find((x) => x.name === nm)
+  if (!row) throw new Error('没有这个实例：' + nm)
+  if (row.alive) await stopInstance(nm, config, {})
+  await sleep(700)
+  return launchInstance({ name: nm, open: opts.open !== false }, config)
+}
+
+/** 面板用的日志尾巴：which=err|out，默认 err。 */
+export function instanceLogTail(nm, config = {}, { which = 'err', lines = 20 } = {}) {
+  const r = readRegistry(config)[nm]
+  if (!r) throw new Error('没有这个实例：' + nm)
+  const file = which === 'out' ? r.outFile : r.errFile
+  const n = Math.max(1, Math.min(200, Number(lines) || 20))
+  return { name: nm, which: which === 'out' ? 'out' : 'err', file: file ?? null, lines: file ? tailLines(file, n) : [] }
+}
+
 export async function stopInstance(nm, config = {}, opts = {}) {
   const registry = readRegistry(config)
   const r = registry[nm]
   if (!r) throw new Error('没有这个实例：' + nm)
-  // 别的 DSH 宿主拉起的实例不归本宿主管；杀了就是替别人停服务
-  if (r.hostId && r.hostId !== HOST_ID) {
-    throw new Error(`实例 ${nm} 属于另一台 DSH 宿主（hostId ${r.hostId}），本宿主不能停它`)
+  // 别的 DSH 宿主拉起的实例不归本宿主管；force:true 才允许「强制停止」（只杀 pid，不删目录）
+  const foreign = Boolean(r.hostId && r.hostId !== HOST_ID)
+  if (foreign && opts.force !== true) {
+    throw new Error(`实例 ${nm} 属于另一台 DSH 宿主（hostId ${r.hostId}），本宿主不能停它；换目录更新后留下的旧实例可用强制停止`)
   }
   let killed = false
   try {
-    // failed 条目没有可信 pid（可能已被系统重用）：不杀，避免误伤别的进程
-    if (r.pid && r.status !== 'failed') {
+    const canKill = r.pid && (r.status !== 'failed' || foreign)
+    if (canKill) {
       process.kill(r.pid)
       killed = true
     }
@@ -862,7 +1005,8 @@ export async function stopInstance(nm, config = {}, opts = {}) {
   }
 
   // 默认保留目录；只有显式 purge:true（或行配置 purgeOnStop:true）才删。
-  const purge = opts.purge === true || (opts.purge === undefined && config.purgeOnStop === true)
+  // 别的宿主的目录一律不删（force 也不行）：那是别人的数据。
+  const purge = !foreign && (opts.purge === true || (opts.purge === undefined && config.purgeOnStop === true))
   let purged = false
   let purgeError = ''
   if (purge) {
@@ -900,9 +1044,47 @@ export async function stopInstance(nm, config = {}, opts = {}) {
     }
   }
 
+  if (foreign) {
+    // 别的宿主的条目保留：force 只负责把进程收掉，登记交给它的宿主自己清扫。
+    // 但 pid 必须抹掉：Windows 会重用 pid，留着它下次强停可能杀到无辜进程。
+    const killedPid = r.pid
+    try {
+      r.pid = null
+      r.status = 'failed'
+      r.forceStoppedBy = HOST_ID
+      r.forceStoppedAt = new Date().toISOString()
+      r.error = r.error || `已被宿主 ${HOST_ID} 强制停止`
+      registry[nm] = r
+      writeRegistry(registry, config)
+    } catch {
+      /* 写不回不影响已经收掉的进程；pid 记在返回里 */
+    }
+    return { name: nm, pid: killedPid, killed, purged: false, purgeError, foreign: true }
+  }
   delete registry[nm]
   writeRegistry(registry, config)
   return { name: nm, pid: r.pid, killed, purged, purgeError }
+}
+
+/** 启动时把 registry 里的旧 token 扫干净：readRegistry 已 normalize，与磁盘不同就写回。 */
+export async function sweepTokens(config = {}) {
+  const p = registryPath(config)
+  if (!existsSync(p)) return 0
+  let before = ''
+  try {
+    before = readFileSync(p, 'utf8')
+  } catch {
+    return 0
+  }
+  if (!/[?&]token=/i.test(before)) return 0
+  const reg = readRegistry(config)
+  if (registryReadFailed) return 0
+  try {
+    writeRegistry(reg, config)
+    return 1
+  } catch {
+    return 0
+  }
 }
 
 export function apply(ctx, config = {}) {
@@ -939,7 +1121,7 @@ export function apply(ctx, config = {}) {
           return {
             text: [
               r.reused ? `实例已在运行，直接复用：${r.name}` : `实例已启动：${r.name}`,
-              `地址：${r.url}`,
+              `地址：${r.url}（不含 token；请在面板点「打开」，host 会现拼带 token 的地址）`,
               `DSH_HOME：${r.home}`,
               `DSH_SOMA_DIR：${r.soma}`,
               `进程：${r.pid}（脱离宿主，宿主重启不影响）`,
@@ -1073,7 +1255,7 @@ export function apply(ctx, config = {}) {
           if (!clientGuard(req, res)) return
           if (req.method !== 'GET' && req.method !== 'HEAD') return deny(res, 'method not allowed', 405)
           try {
-            return send(res, { ok: true, rows: listInstances(config) })
+            return send(res, { ok: true, rows: await listInstancesInfo(config) })
           } catch (e) {
             return deny(res, String(e?.message ?? e), 500)
           }
@@ -1126,8 +1308,71 @@ export function apply(ctx, config = {}) {
             const url = new URL(req.url ?? '/', 'http://localhost')
             const nm = String(url.searchParams.get('name') ?? '').trim()
             const purge = url.searchParams.get('purge') === '1'
-            const r = await stopInstance(nm, config, { purge })
+            const force = url.searchParams.get('force') === '1'
+            const r = await stopInstance(nm, config, { purge, force })
             return send(res, { ok: true, ...r })
+          } catch (e) {
+            return deny(res, String(e?.message ?? e), 500)
+          }
+        },
+      }),
+    )
+
+    ds.push(
+      server.register({
+        kind: 'exact',
+        path: '/__instance/open',
+        handler: async (req, res) => {
+          if (!clientGuard(req, res)) return
+          if (req.method !== 'POST') return deny(res, 'method not allowed', 405)
+          try {
+            const url = new URL(req.url ?? '/', 'http://localhost')
+            const nm = String(url.searchParams.get('name') ?? '').trim()
+            const dry = url.searchParams.get('dry') === '1'
+            return send(res, { ok: true, ...openInstance(nm, config, { dry }) })
+          } catch (e) {
+            return deny(res, String(e?.message ?? e), 500)
+          }
+        },
+      }),
+    )
+
+    ds.push(
+      server.register({
+        kind: 'exact',
+        path: '/__instance/restart',
+        handler: async (req, res) => {
+          if (!clientGuard(req, res)) return
+          if (req.method !== 'POST') return deny(res, 'method not allowed', 405)
+          try {
+            const url = new URL(req.url ?? '/', 'http://localhost')
+            const nm = String(url.searchParams.get('name') ?? '').trim()
+            if (!INSTANCE_NAME_RE.test(nm)) return deny(res, '实例名不合法', 400)
+            send(res, { ok: true, name: nm, pending: true })
+            void restartInstance(nm, config)
+              .then(() => log(`实例 ${nm} 已重启`))
+              .catch((e) => log(`实例 ${nm} 重启失败：${e instanceof Error ? e.message : String(e)}`))
+            return
+          } catch (e) {
+            return deny(res, String(e?.message ?? e), 500)
+          }
+        },
+      }),
+    )
+
+    ds.push(
+      server.register({
+        kind: 'exact',
+        path: '/__instance/logs',
+        handler: async (req, res) => {
+          if (!clientGuard(req, res)) return
+          if (req.method !== 'GET' && req.method !== 'HEAD') return deny(res, 'method not allowed', 405)
+          try {
+            const url = new URL(req.url ?? '/', 'http://localhost')
+            const nm = String(url.searchParams.get('name') ?? '').trim()
+            const which = url.searchParams.get('which') === 'out' ? 'out' : 'err'
+            const lines = Number(url.searchParams.get('lines') ?? 20)
+            return send(res, { ok: true, ...instanceLogTail(nm, config, { which, lines }) })
           } catch (e) {
             return deny(res, String(e?.message ?? e), 500)
           }
@@ -1147,6 +1392,13 @@ export function apply(ctx, config = {}) {
       if (n) log(`清扫死实例：${n} 条标记为 failed`)
     })
     .catch((e) => log('清扫死实例失败：' + (e instanceof Error ? e.message : String(e))))
+
+  // 旧版本写进 registry 的 token：启动时扫一遍写回，关掉「读到剥了但没来得及写」的窗口。
+  void sweepTokens(config)
+    .then((n) => {
+      if (n) log('registry 里的旧 token 已清掉')
+    })
+    .catch((e) => log('清 token 失败：' + (e instanceof Error ? e.message : String(e))))
 
   const idleMinutes = idleMinutesFor(config)
   if (idleMinutes > 0) {
