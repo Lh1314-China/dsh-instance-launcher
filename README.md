@@ -113,8 +113,28 @@ DSH 的自定义注册路由不经过内置 token 鉴权（实测：不带 cooki
 
 - 写死 `~/.dsh` 的其它插件不认 `DSH_HOME`，本插件只能注入已知环境变量（如 soma 的 `DSH_SOMA_DIR`）。`dsh-yebian` 0.2.2 起已改为跟随 `DSH_HOME`。
 - `stop` 只杀本插件记录过的 PID；默认保留实例目录；显式 `purge=true` 才删，删不掉会明确报 `purgeError`，不假装成功
-- token 从实例目录下的 `web-url.txt` 读取；拿不到会报错并指向日志文件，不会假装成功
+- token 从实例目录下的 `web-url.txt` 读取（文件被占时实际用的是 `web-out-<时间戳>.txt`，具体路径记在 registry 的 `outFile`）；拿不到会报错并带上日志尾巴，不会假装成功
 - 需要本机安装 Chrome（`Program Files` 或 `%LOCALAPPDATA%`）
+
+## 更新记录
+
+### 0.3.13（2026-12-05）
+
+稳定性收口，不加功能、不改工具/路由入参：
+
+- **子进程 `error` 监听**：spawn 失败不再变成 unhandled error 把宿主带崩，registry 记 failed。
+- **启动变量补全**：显式注入 `ELECTRON_RUN_AS_NODE=1`；缺它时 Electron 会当桌面 GUI 起（起窗口、没有 web 服务），插件只能白等 120 秒。
+- **日志文件保护**：`web-url.txt` / `web-err.txt` 被占用时退到 `web-out-<时间戳>.txt` / `web-err-<时间戳>.txt`，不再让 EBUSY 打断启动。
+- **token 之后验端口**：拿到 token 再确认端口在听（最多 15 秒），避免把连不上的地址记成 running。
+- **复用前验服务**：`findLiveInstances(verify)` 会带 token 请求一次；pid 被系统重用、端口被别的进程占着都不会误判。
+- **死实例清扫**：apply 启动时 `sweepDead()`，进程没了但 registry 还挂着 running 的条目标 failed。
+- **端口选择**：优先上次成功的端口，其余随机起点，不再每次从 19000 顺序试。
+- **失败信息**：错误里带 `web-err` 尾巴（最多 800 字符），不再只说「看日志」。
+- **失败先收尸**：判 failed 前先 `process.kill` 子进程；failed 条目的 `pid` 置空，面板点「停止」不会误杀被系统重用的 pid。
+- **verify 更稳**：复用前的存活检查 3.5 秒 + 重试一次；进程在、端口在、页面不应答时直接报「先停止再拉起」，不再起第二个（避免孤儿 + 双份内存）。
+- **并发 launch 串行化**：面板连点 / 工具+面板同时触发时，第二个直接走复用。
+- **日志不堆**：时间戳日志只留最近 10 对。
+- 测试：`tests/launch-integration.mjs`（13 项，含并发只起一个、日志被占、死实例清扫、failed pid 不误杀）。
 
 ## License
 

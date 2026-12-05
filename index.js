@@ -20,12 +20,13 @@
 // 诚实边界：
 //   · 插件侧写死 ~/.dsh 的其它插件（如果有）不认 DSH_HOME，本插件只能覆盖已知变量
 //   · 实例的 exe 固定为当前运行的这个 DSH（process.execPath），不接受外部传入自定义程序
-//   · token 从 <dir>/web-url.txt 读；拿不到就报错并指向 web-err.txt，不假装成功
+//   · token 从 <dir>/web-url.txt 读；文件被占时退到 web-out-<时间戳>.txt，
+//     拿不到就报错并带上日志尾巴，不假装成功
 
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { randomBytes } from 'node:crypto'
-import { openSync, closeSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync, realpathSync } from 'node:fs'
+import { openSync, closeSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync, realpathSync, readdirSync, statSync } from 'node:fs'
 import { join, dirname, resolve, sep } from 'node:path'
 import { homedir } from 'node:os'
 import net from 'node:net'
@@ -140,7 +141,7 @@ export async function sweepIdle(config = {}, idleMinutes = IDLE_MINUTES, now = D
   }
 
   // 保住「最后在用的那个」：先看最后有连接的时间，再看启动时间
-  const score = (inst) => lastSeen.get(inst.name) ?? Date.parse(inst.startedAt || '') ?? 0
+  const score = (inst) => lastSeen.get(inst.name) ?? (Date.parse(inst.startedAt || '') || 0)
   let keep = probe[0].inst
   for (const { inst } of probe) if (score(inst) >= score(keep)) keep = inst
 
@@ -217,19 +218,55 @@ function cliPathFor(exe) {
   return join(dirname(exe), 'resources', 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js')
 }
 
-/** 在 19000-19999 里找一个能绑定的端口 */
-function findFreePort(start = 19000, end = 19999) {
+/** 上次成功用的端口：下次优先试它，起得快一点。 */
+function readLastPort(config = {}) {
+  try {
+    const n = Number(readFileSync(join(instancesRoot(config), 'last-port.txt'), 'utf8'))
+    return Number.isInteger(n) && n > 0 ? n : null
+  } catch {
+    return null
+  }
+}
+
+function writeLastPort(port, config = {}) {
+  try {
+    const root = instancesRoot(config)
+    if (!existsSync(root)) mkdirSync(root, { recursive: true })
+    writeFileSync(join(root, 'last-port.txt'), String(port))
+  } catch {
+    /* 记不住不致命 */
+  }
+}
+
+/** 在 19000-19999 里找一个能绑定的端口；优先上次的，其余随机起点，避免每次从 19000 顺序试。 */
+function findFreePort(start = 19000, end = 19999, prefer = null) {
   return new Promise((resolve) => {
-    const tryPort = (p) => {
-      if (p > end) return resolve(null)
+    const span = end - start + 1
+    const seq = []
+    if (Number.isInteger(prefer) && prefer >= start && prefer <= end) seq.push(prefer)
+    const offset = Math.floor(Math.random() * span)
+    for (let i = 0; i < span; i += 1) {
+      const p = start + ((offset + i) % span)
+      if (!seq.includes(p)) seq.push(p)
+    }
+    const tryAt = (i) => {
+      if (i >= seq.length) return resolve(null)
+      const p = seq[i]
       const srv = net.createServer()
-      srv.once('error', () => tryPort(p + 1))
+      srv.once('error', () => {
+        try {
+          srv.close()
+        } catch {
+          /* 已经关了 */
+        }
+        tryAt(i + 1)
+      })
       srv.listen(p, '127.0.0.1', () => {
         const port = srv.address()?.port ?? p
         srv.close(() => resolve(port))
       })
     }
-    tryPort(start)
+    tryAt(0)
   })
 }
 
@@ -246,8 +283,78 @@ function processAlive(pid) {
   try {
     process.kill(pid, 0)
     return true
+  } catch (e) {
+    // EPERM/EACCES = 进程在，只是没权限发信号；ESRCH 才是真没了。
+    return !!(e && (e.code === 'EPERM' || e.code === 'EACCES'))
+  }
+}
+
+/**
+ * 这个地址真的能服务吗：带 token 请求一次，2xx/3xx 才算。
+ * 只证明「pid 存在」不够——Windows 上 pid 会被重用；只证明「端口在听」也不够——
+ * 那个端口可能是别的进程。启动后、复用前都用它验一次。
+ */
+export async function tokenWorks(url, timeoutMs = 2500) {
+  if (!url || typeof fetch !== 'function') return false
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+  try {
+    const res = await fetch(url, { signal: ctrl.signal, redirect: 'manual' })
+    const ok = res.status >= 200 && res.status < 400
+    try {
+      await res.body?.cancel()
+    } catch {
+      /* 连接已经断了就算了 */
+    }
+    return ok
   } catch {
     return false
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** 读文件尾巴（给错误信息用；不吞内容，只裁长度）。 */
+function tailFile(file, max = 800) {
+  try {
+    const s = readFileSync(file, 'utf8').trim()
+    return s.length > max ? s.slice(-max) : s
+  } catch {
+    return ''
+  }
+}
+
+/** 失败时带上 err 的尾巴，而不是只丢一句「看 web-err.txt」。 */
+function describeTail(file, max = 800) {
+  const t = tailFile(file, max)
+  return t ? `\n错误输出：\n${t}` : `\n错误日志：${file}`
+}
+
+/** 时间戳日志只留最近几对，别让实例目录堆满（砚 2026-12-05 提醒）。 */
+function pruneRunLogs(dir, keep = 10) {
+  try {
+    for (const prefix of ['web-out-', 'web-err-']) {
+      const files = readdirSync(dir)
+        .filter((f) => f.startsWith(prefix) && f.endsWith('.txt'))
+        .map((f) => join(dir, f))
+      if (files.length <= keep) continue
+      files.sort((a, b) => {
+        try {
+          return statSync(b).mtimeMs - statSync(a).mtimeMs
+        } catch {
+          return 0
+        }
+      })
+      for (const f of files.slice(keep)) {
+        try {
+          rmSync(f)
+        } catch {
+          /* 删不掉就算了，不耽误启动 */
+        }
+      }
+    }
+  } catch {
+    /* 清不掉不影响启动 */
   }
 }
 
@@ -292,13 +399,23 @@ function openInChrome(url) {
  * 找出所有「真的活着」的实例：进程在 + 端口在听 + 有 url。
  * 单实例上限下，正常情况下最多一个；历史遗留可能多于一个，由调用方清掉多余的。
  */
-async function findLiveInstances(config = {}) {
+async function findLiveInstances(config = {}, { verify = false } = {}) {
   const registry = readRegistry(config)
   const live = []
   for (const [nm, r] of Object.entries(registry)) {
     if (!r || !r.pid || !r.url) continue
     if (!processAlive(r.pid)) continue
     if (r.port && !(await isPortListening(r.port))) continue
+    // 复用前再确认一次页面真的能服务：pid 会被系统重用，端口也可能被别的进程占着。
+    // 实例主线程忙（建索引/大文件）时单次请求可能超时，给两次机会，避免把活实例误判成死的。
+    if (verify) {
+      let ok = await tokenWorks(r.url, 3500)
+      if (!ok) {
+        await sleep(700)
+        ok = await tokenWorks(r.url, 3500)
+      }
+      if (!ok) continue
+    }
     live.push({
       name: nm,
       pid: r.pid,
@@ -307,10 +424,29 @@ async function findLiveInstances(config = {}) {
       home: r.home,
       soma: r.soma,
       dir: r.dir,
+      outFile: r.outFile,
+      errFile: r.errFile,
       startedAt: r.startedAt,
     })
   }
   return live
+}
+
+/**
+ * 进程在、端口在听、但页面没响应的实例：不能当死的直接再起一个（会变孤儿 + 双份内存），
+ * 也不能当活的复用（页面大概率打不开）。让调用方先停下来确认。
+ */
+async function findUnresponsive(config = {}) {
+  const registry = readRegistry(config)
+  const out = []
+  for (const [nm, r] of Object.entries(registry)) {
+    if (!r || !r.pid || !r.url || r.status === 'failed') continue
+    if (!processAlive(r.pid)) continue
+    if (!(r.port && (await isPortListening(r.port)))) continue
+    if (await tokenWorks(r.url, 3500)) continue
+    out.push({ name: nm, pid: r.pid, port: r.port, url: r.url })
+  }
+  return out
 }
 
 /**
@@ -321,8 +457,23 @@ async function findLiveInstances(config = {}) {
  * 单实例上限：已经有一个活着的实例时直接复用它（opts.open !== false 就再打开一次），
  * 不再新建；历史遗留的多余实例会被顺手停掉。
  */
-export async function launchInstance(opts = {}, config = {}) {
-  const liveList = await findLiveInstances(config)
+/** 同一时刻只允许一个 launch 在跑：面板连点 / 工具+面板同时触发时串行化。 */
+let launchChain = Promise.resolve()
+
+export function launchInstance(opts = {}, config = {}) {
+  const run = launchChain.then(
+    () => launchInstanceNow(opts, config),
+    () => launchInstanceNow(opts, config),
+  )
+  launchChain = run.then(
+    () => undefined,
+    () => undefined,
+  )
+  return run
+}
+
+async function launchInstanceNow(opts = {}, config = {}) {
+  const liveList = await findLiveInstances(config, { verify: true })
   if (liveList.length > 0) {
     const keep = liveList[0]
     for (const extra of liveList.slice(1)) {
@@ -335,6 +486,15 @@ export async function launchInstance(opts = {}, config = {}) {
     }
     const openedInChrome = opts.open === false ? false : openInChrome(keep.url)
     return { ...keep, openedInChrome, reused: true }
+  }
+
+  // 有「进程在、端口在、页面不应答」的实例时，不再起第二个：先停再拉，避免孤儿进程。
+  const stuck = await findUnresponsive(config)
+  if (stuck.length > 0) {
+    const s = stuck[0]
+    throw new Error(
+      `实例 ${s.name} 进程在（pid ${s.pid}, port ${s.port}）但页面没响应；先「停止」再拉起，避免出现两个实例`,
+    )
   }
 
   const nm = String(opts.name ?? '').trim() || DEFAULT_INSTANCE_NAME
@@ -356,7 +516,7 @@ export async function launchInstance(opts = {}, config = {}) {
   // 注意：cli.js 在 app.asar 里，纯 node 的 existsSync 看不到、但 exe 自己能读。
   const cli = cliPathFor(exe)
 
-  const port = Number(opts.port) || (await findFreePort())
+  const port = Number(opts.port) || (await findFreePort(19000, 19999, readLastPort(config)))
   if (!port) throw new Error('19000-19999 里没有空闲端口')
   if (await isPortListening(port)) throw new Error(`端口 ${port} 已被占用`)
 
@@ -378,34 +538,93 @@ export async function launchInstance(opts = {}, config = {}) {
   }
   writeRegistry(startReg, config)
 
-  const outFd = openSync(outFile, 'w')
-  const errFd = openSync(errFile, 'w')
+  // 日志文件：固定名被占用/不可写时，退到带时间戳的文件名，不让 EBUSY 打断整个启动。
+  pruneRunLogs(dir)
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  let outPath = outFile
+  let errPath = errFile
+  let outFd = null
+  let errFd = null
+  for (const [o, e] of [
+    [outFile, errFile],
+    [join(dir, `web-out-${stamp}.txt`), join(dir, `web-err-${stamp}.txt`)],
+  ]) {
+    try {
+      outFd = openSync(o, 'w')
+      try {
+        errFd = openSync(e, 'w')
+      } catch (e2) {
+        closeSync(outFd)
+        outFd = null
+        throw e2
+      }
+      outPath = o
+      errPath = e
+      break
+    } catch (e) {
+      moduleLog(`打开日志失败 ${o}：${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+  if (!outFd || !errFd) throw new Error('无法创建实例日志文件（被占用或不可写）：' + dir)
 
   const env = {
     ...process.env,
+    // 2026-12-05 实测：不带这个变量，Electron 会当成桌面 GUI 启动（起窗口、不起 web 服务），
+    // 然后插件白等 120 秒。dsh.cmd 里也是这么设的，这里必须显式补上。
+    ELECTRON_RUN_AS_NODE: '1',
     DSH_HOME: home,
     DSH_SOMA_DIR: somaDir,
   }
 
-  const child = spawn(
-    exe,
-    ['--expose-internals', cli, '--profile', 'web', '--port', String(port), '--no-open'],
-    { env, detached: true, stdio: ['ignore', outFd, errFd], windowsHide: true },
-  )
-  child.unref()
-  closeSync(outFd)
-  closeSync(errFd)
-  if (!child.pid) {
-    throw new Error('启动失败：spawn 没拿到 pid（检查 exe / cli 路径）；错误日志：' + errFile)
+  // spawn 同步失败抛异常；异步失败走 'error' 事件。没有监听器 = unhandled error，会带崩宿主。
+  let spawnError = null
+  let child = null
+  try {
+    child = spawn(
+      exe,
+      ['--expose-internals', cli, '--profile', 'web', '--port', String(port), '--no-open'],
+      { env, detached: true, stdio: ['ignore', outFd, errFd], windowsHide: true },
+    )
+    child.on('error', (e) => {
+      spawnError = e
+    })
+    child.unref()
+  } catch (e) {
+    spawnError = e
+  } finally {
+    closeSync(outFd)
+    closeSync(errFd)
   }
 
-  // 等 token：最长 120 秒，每 1.5 秒看一次文件
+  if (!child || !child.pid) {
+    const msg = spawnError instanceof Error ? spawnError.message : 'spawn 没拿到 pid（检查 exe / cli 路径）'
+    const failed = readRegistry(config)
+    failed[nm] = {
+      name: nm,
+      status: 'failed',
+      pid: null,
+      port,
+      url: null,
+      home,
+      soma: somaDir,
+      dir,
+      startedAt: failed[nm]?.startedAt || new Date().toISOString(),
+      outFile: outPath,
+      errFile: errPath,
+      error: '启动失败：' + msg + describeTail(errPath),
+    }
+    writeRegistry(failed, config)
+    throw new Error(`实例 ${nm} 启动失败：` + msg + describeTail(errPath))
+  }
+
+  // 等 token：最长 120 秒，每 0.5 秒看一次文件；子进程报错或退出就提前结束
   let url = null
   const deadline = Date.now() + 120000
   while (Date.now() < deadline) {
-    await sleep(1500)
+    await sleep(500)
+    if (spawnError) break
     try {
-      const m = readFileSync(outFile, 'utf8').match(/http:\/\/127\.0\.0\.1:\d+\/\?token=[A-Za-z0-9_-]+/)
+      const m = readFileSync(outPath, 'utf8').match(/http:\/\/127\.0\.0\.1:\d+\/\?token=[A-Za-z0-9_-]+/)
       if (m) {
         url = m[0]
         break
@@ -416,32 +635,90 @@ export async function launchInstance(opts = {}, config = {}) {
     if (!processAlive(child.pid)) break
   }
 
+  // 有 token 不等于能服务：带 token 请求一次页面（端口被别人占着也能分辨出来），最多 15 秒
+  if (url && !(await tokenWorks(url, 2500))) {
+    const born = Date.now() + 15000
+    while (Date.now() < born && !(await tokenWorks(url, 2500))) {
+      if (!processAlive(child.pid)) break
+      await sleep(500)
+    }
+    if (!(await tokenWorks(url, 2500))) {
+      const why = processAlive(child.pid) ? '端口在但页面不应答' : '进程已退出'
+      spawnError = spawnError || new Error(`token 已打印，但 ${port} ${why}`)
+      url = null
+    }
+  }
+
+  if (!url) {
+    // 判失败前先把子进程收掉：别留一个「failed 但活着」的进程占端口
+    try {
+      process.kill(child.pid)
+    } catch {
+      /* 已经退了 */
+    }
+  }
+
   const registry = readRegistry(config)
   registry[nm] = {
     name: nm,
     status: url ? 'running' : 'failed',
-    pid: child.pid,
+    // failed 条目不再保留 pid：面板的「停止」不能拿一个可能被系统重用的 pid 去杀别人
+    pid: url ? child.pid : null,
+    failedPid: url ? undefined : child.pid,
     port,
     url,
     home,
     soma: somaDir,
     dir,
     startedAt: registry[nm]?.startedAt || new Date().toISOString(),
-    error: url ? undefined : '120 秒内没拿到 token，看 ' + errFile,
+    outFile: outPath,
+    errFile: errPath,
+    error: url
+      ? undefined
+      : '启动失败：' + (spawnError instanceof Error ? spawnError.message : '120 秒内没拿到 token') + describeTail(errPath),
   }
   writeRegistry(registry, config)
 
   if (!url) {
-    if (!processAlive(child.pid)) {
-      throw new Error(`实例 ${nm} 启动失败（进程已退出），看错误日志：${errFile}`)
-    }
-    throw new Error(`实例 ${nm} 进程在（pid ${child.pid}, port ${port}），但 120 秒内没拿到 token；看 ${errFile} 和 ${outFile}`)
+    throw new Error(
+      `实例 ${nm} 启动失败：` +
+        (spawnError instanceof Error ? spawnError.message : '120 秒内没拿到 token') +
+        describeTail(errPath),
+    )
   }
+
+  writeLastPort(port, config)
 
   // 默认用 Chrome 打开（涵儿要的「一键拉起新 Chrome 的 DSH web 端」）
   const openedInChrome = opts.open === false ? false : openInChrome(url)
 
-  return { name: nm, pid: child.pid, port, url, home, soma: somaDir, dir, openedInChrome }
+  return { name: nm, pid: child.pid, port, url, home, soma: somaDir, dir, outFile: outPath, errFile: errPath, openedInChrome }
+}
+
+/**
+ * 清扫死实例：registry 里进程已经不在的条目，标成 failed（不删目录、不删记录）。
+ * 启动时跑一次；不靠「用户点开面板才发现」。
+ */
+export async function sweepDead(config = {}, now = Date.now()) {
+  const registry = readRegistry(config)
+  let changed = 0
+  for (const [, r] of Object.entries(registry)) {
+    if (!r || !r.pid) continue
+    if (r.status === 'failed') continue
+    if (processAlive(r.pid)) {
+      // pid 可能被系统重用了：有端口的话再确认端口，端口不在听才判死
+      if (!r.port) continue
+      if (await isPortListening(r.port)) continue
+    }
+    r.status = 'failed'
+    r.error = r.error || '进程已不在（pid ' + r.pid + '）'
+    r.failedPid = r.pid
+    r.pid = null
+    r.diedAt = new Date(now).toISOString()
+    changed += 1
+  }
+  if (changed) writeRegistry(registry, config)
+  return changed
 }
 
 /** 行配置优先，环境变量 DSH_INSTANCE_IDLE_MIN 仍可压过它（0 = 关闭）。 */
@@ -465,6 +742,8 @@ export function listInstances(config = {}) {
       url: r.url ?? null,
       alive: r.pid ? processAlive(r.pid) : false,
       startedAt: r.startedAt,
+      outFile: r.outFile ?? null,
+      errFile: r.errFile ?? null,
       error: r.error,
       idle: idleInfo(nm, idleMinutes),
       autoStopMinutes: idleMinutes,
@@ -479,7 +758,8 @@ export async function stopInstance(nm, config = {}, opts = {}) {
   if (!r) throw new Error('没有这个实例：' + nm)
   let killed = false
   try {
-    if (r.pid) {
+    // failed 条目没有可信 pid（可能已被系统重用）：不杀，避免误伤别的进程
+    if (r.pid && r.status !== 'failed') {
       process.kill(r.pid)
       killed = true
     }
@@ -767,6 +1047,13 @@ export function apply(ctx, config = {}) {
   // 空闲自动关（涵儿 2026-12-03 定：没用就自动关，别白占内存）。
   // 每 60 秒扫一次：实例端口上连续 IDLE_MINUTES 分钟没有 ESTABLISHED 连接 → 停掉。
   // 设 DSH_INSTANCE_IDLE_MIN=0 可关掉这个行为。
+  // 清扫死实例：进程没了但 registry 还挂着 running 的，启动时标 failed。
+  void sweepDead(config)
+    .then((n) => {
+      if (n) log(`清扫死实例：${n} 条标记为 failed`)
+    })
+    .catch((e) => log('清扫死实例失败：' + (e instanceof Error ? e.message : String(e))))
+
   const idleMinutes = idleMinutesFor(config)
   if (idleMinutes > 0) {
     const idleTimer = setInterval(() => {
