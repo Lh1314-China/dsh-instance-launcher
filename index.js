@@ -633,7 +633,7 @@ async function launchInstanceNow(opts = {}, config = {}) {
   if (stuck.length > 0) {
     const s = stuck[0]
     throw new Error(
-      `实例 ${s.name} 进程在（pid ${s.pid}, port ${s.port}）但页面没响应；先「停止」再拉起，避免出现两个实例`,
+      `实例 ${s.name} 进程在（pid ${s.pid}, port ${s.port}）但页面没响应；先「停止」再拉起，避免出现两个实例（也可能是 token 文件缺失，可先在面板点「打开」试试）`,
     )
   }
 
@@ -765,6 +765,9 @@ async function launchInstanceNow(opts = {}, config = {}) {
     throw new Error(`实例 ${nm} 启动失败：` + msg + describeTail(errPath))
   }
 
+  // 新进程可能复用了旧 pid：先清掉旧的内存缓存
+  MEM_CACHE.delete(child.pid)
+
   // 等 token：最长 120 秒，每 0.5 秒看一次文件；子进程报错或退出就提前结束
   let url = null
   const deadline = Date.now() + 120000
@@ -832,9 +835,13 @@ async function launchInstanceNow(opts = {}, config = {}) {
     writeRegistry(registry, config)
   } catch (e) {
     // 进程已经起来、token 也拿到了：写入失败不能悄悄吞，否则留下一个「看不见的孤儿」
+    const detail = e instanceof Error ? e.message : String(e)
+    if (!url) {
+      throw new Error(`实例 ${nm} 启动失败（还没拿到 token，进程已收掉），而且 registry 写入也失败：${detail}`)
+    }
     throw new Error(
       `实例 ${nm} 已经起来（pid ${child.pid}, port ${port}），但 registry 写入失败：` +
-        `${e instanceof Error ? e.message : String(e)}。先手动记下这组 pid/端口，修好 instances.json 再回来。`,
+        `${detail}。先手动记下这组 pid/端口，修好 instances.json 再回来。`,
     )
   }
 
@@ -930,9 +937,24 @@ export function listInstances(config = {}) {
   return rows
 }
 
-/** 进程常驻内存（MB，尽力而为）：Windows 用 tasklist，其它平台读 /proc。 */
+/** 进程常驻内存（MB，尽力而为）：Windows 用 tasklist，其它平台读 /proc。10 秒缓存，别每次刷新都拉。 */
+const MEM_CACHE = new Map()
+const MEM_TTL_MS = 10000
+let memCacheHits = 0
+
+/** 测试用：看缓存命中/大小（不暴露 Map 本身，避免外部乱改）。 */
+export function __memCacheStats() {
+  return { size: MEM_CACHE.size, hits: memCacheHits }
+}
+
 export async function processMemoryMB(pid) {
   if (!pid) return null
+  const hit = MEM_CACHE.get(pid)
+  if (hit && Date.now() - hit.at < MEM_TTL_MS) {
+    memCacheHits += 1
+    return hit.mb
+  }
+  let mb = null
   try {
     if (process.platform === 'win32') {
       const { stdout } = await execFileAsync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], {
@@ -940,15 +962,21 @@ export async function processMemoryMB(pid) {
         timeout: 4000,
       })
       const m = String(stdout).match(/"[^"]*","\d+","[^"]*","\d+","([\d,.]+) K"/)
-      if (m) return Math.round(Number(m[1].replace(/[,.]/g, '')) / 1024)
-      return null
+      if (m) mb = Math.round(Number(m[1].replace(/[,.]/g, '')) / 1024)
+    } else {
+      const raw = readFileSync(`/proc/${pid}/statm`, 'utf8').split(/\s+/)
+      const pages = Number(raw[1])
+      if (Number.isFinite(pages)) mb = Math.round((pages * 4096) / 1024 / 1024)
     }
-    const raw = readFileSync(`/proc/${pid}/statm`, 'utf8').split(/\s+/)
-    const pages = Number(raw[1])
-    return Number.isFinite(pages) ? Math.round((pages * 4096) / 1024 / 1024) : null
   } catch {
-    return null
+    mb = null
   }
+  // 只缓存有效读数：一次 tasklist 抖动不该把「无内存」钉住 10 秒
+  if (mb !== null) {
+    if (MEM_CACHE.size > 64) MEM_CACHE.clear()
+    MEM_CACHE.set(pid, { at: Date.now(), mb })
+  }
+  return mb
 }
 
 /** 面板用：列表 + 内存（多一次 tasklist，只在刷新时跑）。 */
@@ -962,7 +990,7 @@ export function openInstance(nm, config = {}, { dry = false } = {}) {
   const r = readRegistry(config)[nm]
   if (!r) throw new Error('没有这个实例：' + nm)
   const openUrl = openUrlFor(r)
-  if (!openUrl) throw new Error(`实例 ${nm} 还没有可用的地址（可能没启动成功）`)
+  if (!openUrl) throw new Error(`实例 ${nm} 还没有可用的地址（可能没启动成功，或记录 token 的日志文件被删了（web-url.txt / web-out-*.txt）；重启实例可恢复）`)
   return { name: nm, url: openUrl, openedInChrome: dry ? false : openInChrome(openUrl) }
 }
 
@@ -1003,6 +1031,8 @@ export async function stopInstance(nm, config = {}, opts = {}) {
   } catch {
     killed = false
   }
+  // pid 会重用：停掉之后清掉内存缓存，别把旧进程的数字挂到新进程头上
+  if (r.pid) MEM_CACHE.delete(r.pid)
 
   // 默认保留目录；只有显式 purge:true（或行配置 purgeOnStop:true）才删。
   // 别的宿主的目录一律不删（force 也不行）：那是别人的数据。

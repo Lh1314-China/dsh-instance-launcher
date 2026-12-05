@@ -13,7 +13,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, existsSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
-import { launchInstance, stopInstance, sweepDead, tokenWorks, openInstance, instanceLogTail, listInstances, stripTokenFromUrl, sweepTokens } from '../index.js'
+import { launchInstance, stopInstance, sweepDead, tokenWorks, openInstance, instanceLogTail, listInstances, stripTokenFromUrl, sweepTokens, processMemoryMB, __memCacheStats } from '../index.js'
 
 const root = mkdtempSync(join(tmpdir(), 'dsh-inst-013-'))
 process.env.DSH_INSTANCE_ROOT = join(root, 'instances')
@@ -197,6 +197,17 @@ try {
   const swept = await sweepTokens(config)
   const rawReg = readFileSync(join(root, 'instances', 'instances.json'), 'utf8')
   check('18 sweepTokens：写回后没有 token', swept === 1 && !/token=/.test(rawReg), 'swept=' + swept + ' hasToken=' + /token=/.test(rawReg))
+
+  // 19) 内存读数有缓存：第二次必须命中（命中计数 +1），否则这条测试证明不了缓存
+  const mem1 = await processMemoryMB(process.pid)
+  const afterFirst = __memCacheStats()
+  const mem2 = await processMemoryMB(process.pid)
+  const afterSecond = __memCacheStats()
+  check(
+    '19 内存缓存命中',
+    mem1 === mem2 && afterSecond.hits === afterFirst.hits + 1,
+    `hits ${afterFirst.hits}->${afterSecond.hits} size=${afterSecond.size} m1=${mem1} m2=${mem2}`,
+  )
 
   // 收尾
   for (const nm of ['t4', 't5', 'q1', 't10', 't16']) {
