@@ -118,6 +118,11 @@ DSH 的自定义注册路由不经过内置 token 鉴权（实测：不带 cooki
 
 ## 更新记录
 
+### 0.3.15（2026-12-05）
+
+- 修复 0.3.14 的发布事故：`package.json` 被写入了 UTF-8 BOM，DSH 安装校验报 `SyntaxError: Unexpected token '﻿'`，装不上。本版去掉 BOM；npm 上的 0.3.14 已 deprecated。
+- 功能与 0.3.14 相同：多宿主属主（hostId）、registry 原子写、启动队列上限 3、失败冷却 1.5s。
+
 ### 0.3.14（2026-12-05）
 
 多宿主隔离 + 启动闸门：
