@@ -1,6 +1,6 @@
-{
+﻿{
   "name": "dsh-instance-launcher",
-  "version": "0.3.13",
+  "version": "0.3.14",
   "description": "一键拉起隔离的 DSH web 实例：左侧栏面板 + 拉起按钮，独立 DSH_HOME、独立 DSH_SOMA_DIR、独立端口，自动注入环境变量，用 Chrome 打开带 token 的界面。",
   "dependencies": {
     "@deepseek-ai/cosmokit": "^1.9.0",

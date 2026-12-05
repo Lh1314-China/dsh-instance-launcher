@@ -25,8 +25,8 @@
 
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { randomBytes } from 'node:crypto'
-import { openSync, closeSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync, realpathSync, readdirSync, statSync } from 'node:fs'
+import { randomBytes, createHash } from 'node:crypto'
+import { openSync, closeSync, mkdirSync, existsSync, readFileSync, writeFileSync, renameSync, rmSync, realpathSync, readdirSync, statSync } from 'node:fs'
 import { join, dirname, resolve, sep } from 'node:path'
 import { homedir } from 'node:os'
 import net from 'node:net'
@@ -62,6 +62,21 @@ const TEXT_OUTPUT = {
 }
 
 const INSTANCE_NAME_RE = /^[a-zA-Z0-9_-]{1,32}$/
+
+/**
+ * 这台 DSH 的身份：由 exe 路径派生。
+ * 同一份安装重启后不变（旧实例还能认领回来）；多份安装（主 DSH / 测试版）互不相同，
+ * 共用同一个 DSH_HOME 时也不会把对方的实例当成自己的。测试可用 DSH_INSTANCE_HOST_ID 覆盖。
+ */
+const HOST_ID = (() => {
+  const forced = process.env.DSH_INSTANCE_HOST_ID
+  if (forced) return String(forced).slice(0, 32)
+  try {
+    return createHash('sha256').update(String(process.execPath).toLowerCase()).digest('hex').slice(0, 12)
+  } catch {
+    return 'unknown'
+  }
+})()
 
 // 单实例上限（涵儿 2026-12-03 定）：这个插件只保留「一个」DSH web 端。
 // 已有活着的实例时，按钮只会打开它，不再新建——避免多点几下就多出几个 195MB 的进程。
@@ -201,17 +216,53 @@ function registryPath(config = {}) {
 }
 
 function readRegistry(config = {}) {
+  const p = registryPath(config)
+  registryReadFailed = false
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      return JSON.parse(readFileSync(p, 'utf8'))
+    } catch (e) {
+      if (!existsSync(p)) return {}
+      // 存在但读不懂：可能是另一台宿主正在换写（或换写中断）。等 60ms 再读一次。
+      if (attempt === 0) sleepSync(60)
+    }
+  }
+  // 二次都失败：当空表继续会诱发「看不见活实例 → 再起一个 → 覆盖对方条目」，
+  // 所以记下这次失败，写回时拒绝覆盖（见 writeRegistry）。
+  registryReadFailed = true
+  return {}
+}
+
+function sleepSync(ms) {
   try {
-    return JSON.parse(readFileSync(registryPath(config), 'utf8'))
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
   } catch {
-    return {}
+    /* 不支持就跳过等待 */
   }
 }
+
+let registryReadFailed = false
 
 function writeRegistry(reg, config = {}) {
   const root = instancesRoot(config)
   if (!existsSync(root)) mkdirSync(root, { recursive: true })
-  writeFileSync(registryPath(config), JSON.stringify(reg, null, 2))
+  const target = registryPath(config)
+  if (registryReadFailed && existsSync(target)) {
+    throw new Error(`instances.json 解析失败，拒绝回写（防止覆盖另一台宿主的条目）：${target}`)
+  }
+  // 先写临时文件再 rename：另一台宿主读到的要么是旧整份、要么是新整份，不会读到半截。
+  const tmp = `${target}.${process.pid}.tmp`
+  writeFileSync(tmp, JSON.stringify(reg, null, 2))
+  try {
+    renameSync(tmp, target)
+  } catch (e) {
+    try {
+      rmSync(tmp, { force: true })
+    } catch {
+      /* 清不掉临时文件不影响主流程 */
+    }
+    throw e
+  }
 }
 
 function cliPathFor(exe) {
@@ -404,6 +455,7 @@ async function findLiveInstances(config = {}, { verify = false } = {}) {
   const live = []
   for (const [nm, r] of Object.entries(registry)) {
     if (!r || !r.pid || !r.url) continue
+    if (r.hostId && r.hostId !== HOST_ID) continue
     if (!processAlive(r.pid)) continue
     if (r.port && !(await isPortListening(r.port))) continue
     // 复用前再确认一次页面真的能服务：pid 会被系统重用，端口也可能被别的进程占着。
@@ -441,6 +493,7 @@ async function findUnresponsive(config = {}) {
   const out = []
   for (const [nm, r] of Object.entries(registry)) {
     if (!r || !r.pid || !r.url || r.status === 'failed') continue
+    if (r.hostId && r.hostId !== HOST_ID) continue
     if (!processAlive(r.pid)) continue
     if (!(r.port && (await isPortListening(r.port)))) continue
     if (await tokenWorks(r.url, 3500)) continue
@@ -459,17 +512,42 @@ async function findUnresponsive(config = {}) {
  */
 /** 同一时刻只允许一个 launch 在跑：面板连点 / 工具+面板同时触发时串行化。 */
 let launchChain = Promise.resolve()
+/** 排队上限：连点不再无限堆 120 秒的启动尝试。 */
+const LAUNCH_QUEUE_MAX = 3
+/** 失败后冷却：一次瞬时失败（端口竞争等）先歇 1.5 秒再试下一发。 */
+const LAUNCH_FAIL_COOLDOWN_MS = 1500
+let launchPending = 0
+let cooldownUntil = 0
 
 export function launchInstance(opts = {}, config = {}) {
+  if (launchPending >= LAUNCH_QUEUE_MAX) {
+    return Promise.reject(new Error(`启动队列已满（最多 ${LAUNCH_QUEUE_MAX} 个在排），稍后再试`))
+  }
+  launchPending += 1
   const run = launchChain.then(
-    () => launchInstanceNow(opts, config),
-    () => launchInstanceNow(opts, config),
+    () => runQueuedLaunch(opts, config),
+    () => runQueuedLaunch(opts, config),
   )
   launchChain = run.then(
     () => undefined,
     () => undefined,
   )
   return run
+}
+
+async function runQueuedLaunch(opts, config) {
+  try {
+    const wait = cooldownUntil - Date.now()
+    if (wait > 0) await sleep(wait)
+    const res = await launchInstanceNow(opts, config)
+    cooldownUntil = 0
+    return res
+  } catch (e) {
+    cooldownUntil = Date.now() + LAUNCH_FAIL_COOLDOWN_MS
+    throw e
+  } finally {
+    launchPending -= 1
+  }
 }
 
 async function launchInstanceNow(opts = {}, config = {}) {
@@ -502,6 +580,12 @@ async function launchInstanceNow(opts = {}, config = {}) {
     throw new Error('实例名只能使用字母、数字、下划线、连字符，长度 1-32')
   }
 
+  // 同名条目属于另一台宿主时不要覆盖：两台 DSH 共用一个 DSH_HOME 时最常见的互踩
+  const existingSameName = readRegistry(config)[nm]
+  if (existingSameName && existingSameName.hostId && existingSameName.hostId !== HOST_ID) {
+    throw new Error(`实例名 ${nm} 属于另一台 DSH 宿主；换一个 name 再拉起`)
+  }
+
   const root = instancesRoot(config)
   const dir = join(root, nm)
   const home = join(dir, 'home')
@@ -527,6 +611,7 @@ async function launchInstanceNow(opts = {}, config = {}) {
   const startReg = readRegistry(config)
   startReg[nm] = {
     name: nm,
+    hostId: HOST_ID,
     status: 'starting',
     pid: null,
     port,
@@ -601,6 +686,7 @@ async function launchInstanceNow(opts = {}, config = {}) {
     const failed = readRegistry(config)
     failed[nm] = {
       name: nm,
+      hostId: HOST_ID,
       status: 'failed',
       pid: null,
       port,
@@ -661,6 +747,7 @@ async function launchInstanceNow(opts = {}, config = {}) {
   const registry = readRegistry(config)
   registry[nm] = {
     name: nm,
+    hostId: HOST_ID,
     status: url ? 'running' : 'failed',
     // failed 条目不再保留 pid：面板的「停止」不能拿一个可能被系统重用的 pid 去杀别人
     pid: url ? child.pid : null,
@@ -705,6 +792,8 @@ export async function sweepDead(config = {}, now = Date.now()) {
   for (const [, r] of Object.entries(registry)) {
     if (!r || !r.pid) continue
     if (r.status === 'failed') continue
+    // 别的 DSH 宿主拉起的实例不归本宿主清扫
+    if (r.hostId && r.hostId !== HOST_ID) continue
     if (processAlive(r.pid)) {
       // pid 可能被系统重用了：有端口的话再确认端口，端口不在听才判死
       if (!r.port) continue
@@ -741,6 +830,7 @@ export function listInstances(config = {}) {
       port: r.port ?? null,
       url: r.url ?? null,
       alive: r.pid ? processAlive(r.pid) : false,
+      hostId: r.hostId ?? null,
       startedAt: r.startedAt,
       outFile: r.outFile ?? null,
       errFile: r.errFile ?? null,
@@ -756,6 +846,10 @@ export async function stopInstance(nm, config = {}, opts = {}) {
   const registry = readRegistry(config)
   const r = registry[nm]
   if (!r) throw new Error('没有这个实例：' + nm)
+  // 别的 DSH 宿主拉起的实例不归本宿主管；杀了就是替别人停服务
+  if (r.hostId && r.hostId !== HOST_ID) {
+    throw new Error(`实例 ${nm} 属于另一台 DSH 宿主（hostId ${r.hostId}），本宿主不能停它`)
+  }
   let killed = false
   try {
     // failed 条目没有可信 pid（可能已被系统重用）：不杀，避免误伤别的进程
